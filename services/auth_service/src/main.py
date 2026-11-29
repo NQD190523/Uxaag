@@ -30,14 +30,26 @@ from shared.request_logging import RequestLoggingMiddleware
 # import-time messages use the shared handlers. Level comes from LOG_LEVEL.
 setup_logging("auth-service")
 
+from contextlib import asynccontextmanager  # noqa: E402
+
 from api.endpoints import router  # noqa: E402
 from api.user import router as user_router  # noqa: E402
+from db.database import warm_pool  # noqa: E402
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """App lifespan: open a few DB connections before serving (see ``warm_pool``)."""
+    await warm_pool()
+    yield
+
 
 # Create FastAPI app
 app = FastAPI(
     title="Auth Service",
     description="User authentication and authorization service",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Add CORS middleware
