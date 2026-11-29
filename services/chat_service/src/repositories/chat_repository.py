@@ -285,11 +285,48 @@ class ChatRepository(AsyncBaseRepository):
                     chatParticipant.chat_room_id == chat_room_id,
                     chatParticipant.user_id == user_id,
                 )
+                # (room, user) has no unique constraint; if duplicate rows exist, prefer
+                # an active one so history's access check keeps the "any active row" rule.
+                .order_by(desc(chatParticipant.is_active))
             )
             result = await self.session.execute(statement)
             return result.scalars().first()
         except Exception as e:
             logger.debug("Failed to get chat room participant by user id")
+            raise
+
+    async def get_participants_of_user_in_rooms(
+        self, user_id: int, chat_room_ids: List[int]
+    ) -> List[chatParticipant]:
+        """Get the user's participant rows for several rooms in one query.
+
+        Why: room lists built the caller's status with one query per room, and each
+        query is a full round trip to the remote DB.
+
+        Args:
+            user_id: User whose rows to read.
+            chat_room_ids: Rooms to look in; an empty list returns ``[]`` without a query.
+
+        Returns:
+            The rows found (rooms where the user was never a member are absent).
+        """
+        if not chat_room_ids:
+            return []
+        try:
+            # Active rows first, so the caller's "first row per room" matches the
+            # single-room lookup when duplicate rows exist.
+            statement = (
+                select(chatParticipant)
+                .where(
+                    chatParticipant.user_id == user_id,
+                    chatParticipant.chat_room_id.in_(chat_room_ids),
+                )
+                .order_by(desc(chatParticipant.is_active))
+            )
+            result = await self.session.execute(statement)
+            return list(result.scalars().all())
+        except Exception:
+            logger.debug("Failed to get participant rows for rooms")
             raise
 
     async def reactivate_participant(self, participant: chatParticipant) -> chatParticipant:

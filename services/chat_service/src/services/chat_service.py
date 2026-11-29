@@ -283,6 +283,47 @@ class ChatService:
             chat_room_id=chat_room_id,
             user_id=user_id,
         )
+        return self._status_from_participant(chat_room_id, user_id, participant)
+
+    async def get_current_user_chat_room_statuses(
+        self,
+        chat_room_ids: List[int],
+        user_id: int,
+        session: AsyncSession,
+    ) -> dict[int, CurrentUserChatRoomStatusResponse]:
+        """Get the user's membership status in several rooms with one query.
+
+        Same rule as ``get_current_user_chat_room_status``. Why: room lists called that
+        once per room, i.e. one remote DB round trip per room.
+
+        Args:
+            chat_room_ids: Rooms to report on.
+            user_id: User whose membership to read.
+            session: Request-scoped DB session.
+
+        Returns:
+            Status per room id; every id in ``chat_room_ids`` has an entry.
+        """
+        chat_repository: ChatRepository = ChatRepository(session=session)
+        rows = await chat_repository.get_participants_of_user_in_rooms(
+            user_id=user_id, chat_room_ids=chat_room_ids
+        )
+        by_room: dict[int, chatParticipant] = {}
+        for row in rows:
+            # Keep the first row per room, like the single-room lookup's ``.first()``.
+            by_room.setdefault(int(row.chat_room_id), row)
+        return {
+            room_id: self._status_from_participant(room_id, user_id, by_room.get(room_id))
+            for room_id in chat_room_ids
+        }
+
+    @staticmethod
+    def _status_from_participant(
+        chat_room_id: int,
+        user_id: int,
+        participant: chatParticipant | None,
+    ) -> CurrentUserChatRoomStatusResponse:
+        """Map a participant row (or None for "never a member") to the status schema."""
         if participant is None:
             return CurrentUserChatRoomStatusResponse(
                 user_id=user_id,
@@ -292,12 +333,11 @@ class ChatService:
                 joined_at=None,
                 left_at=None,
             )
-        is_active = bool(participant.is_active)
         return CurrentUserChatRoomStatusResponse(
             user_id=user_id,
             chat_room_id=chat_room_id,
             is_member=True,
-            is_active=is_active,
+            is_active=bool(participant.is_active),
             joined_at=participant.joined_at,
             left_at=participant.left_at,
         )

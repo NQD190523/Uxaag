@@ -25,6 +25,8 @@ from schemas.chat import (
     ChatRoomCreateRequest,
     ChatRoomUpdateRequest,
     ChatRoomUpdateResponse,
+    CurrentUserChatRoomStatusResponse,
+    LastMessagePreviewResponse,
     LeaveChatRoomResponse,
     LatestChatMessageResponse,
     RoomMembershipResponse,
@@ -65,10 +67,34 @@ async def _require_participant(
         )
 
 
-async def _build_user_chat_room_response(
-    room: chatRoom,
+async def _build_user_chat_room_responses(
+    rooms: List[chatRoom],
     user_id: int,
     session: AsyncSession,
+) -> List[UserChatRoomResponse]:
+    """Map rooms to list items, reading the user's status in all of them with one query.
+
+    Why batched: one status query per room cost one remote DB round trip per room.
+
+    Args:
+        rooms: Rooms to map, in output order.
+        user_id: User the ``current_user_status`` of each item refers to.
+        session: Request-scoped DB session.
+    """
+    statuses = await chat_service.get_current_user_chat_room_statuses(
+        chat_room_ids=[int(room.chat_room_id) for room in rooms],
+        user_id=int(user_id),
+        session=session,
+    )
+    return [
+        _build_user_chat_room_response(room, statuses[int(room.chat_room_id)])
+        for room in rooms
+    ]
+
+
+def _build_user_chat_room_response(
+    room: chatRoom,
+    current_user_status: CurrentUserChatRoomStatusResponse,
 ) -> UserChatRoomResponse:
     """Map a ``chatRoom`` row plus the user's membership status to the list-item schema.
 
@@ -76,11 +102,6 @@ async def _build_user_chat_room_response(
     and is None while ``last_message_id`` is unset. The UUID columns are converted
     with ``str()`` to match ``LatestChatMessageResponse``.
     """
-    current_user_status = await chat_service.get_current_user_chat_room_status(
-        chat_room_id=int(room.chat_room_id),
-        user_id=int(user_id),
-        session=session,
-    )
     latest_message = None
     if room.last_message_id:
         latest_message = LatestChatMessageResponse(
@@ -221,10 +242,7 @@ async def get_user_chat_rooms(
         rooms: List[chatRoom] = await chat_service.get_all_user_chat_rooms(
             user_id=user_id, session=session
         )
-        return [
-            await _build_user_chat_room_response(room, int(user_id), session)
-            for room in rooms
-        ]
+        return await _build_user_chat_room_responses(rooms, int(user_id), session)
     except HTTPException:
         raise
     except Exception as e:
@@ -269,13 +287,11 @@ async def get_profile_user_chat_rooms(
                 user_id=int(user_id), session=session
             )
             caller_room_ids = {room.chat_room_id for room in caller_rooms}
-        responses = []
-        for room in rooms:
-            item = await _build_user_chat_room_response(room, profile_user_id, session)
+        responses = await _build_user_chat_room_responses(rooms, profile_user_id, session)
+        for room, item in zip(rooms, responses):
             if room.chat_room_id not in caller_room_ids:
                 item.latest_message = None
                 item.description = None
-            responses.append(item)
         return responses
     except HTTPException:
         raise
@@ -476,7 +492,19 @@ async def get_chat_messages(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="chat_room_id must be numeric",
             )
-        await _require_participant(room_id, user_id, session)
+        # One participant query serves both the access check and ``current_user_status``.
+        # Why: each query is a full round trip to the remote DB (~230 ms from the dev PC).
+        # SECURITY: same rule as ``_require_participant`` (row exists and is active).
+        current_user_status = await chat_service.get_current_user_chat_room_status(
+            chat_room_id=room_id,
+            user_id=int(user_id),
+            session=session,
+        )
+        if not (current_user_status.is_member and current_user_status.is_active):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not a participant of this chat room",
+            )
 
         # Why paged: rooms grow without bound and the UI rendered every message on open.
         messages, has_more = await chat_service.get_chat_messages_page(
@@ -487,14 +515,15 @@ async def get_chat_messages(
                 chat_room_id=room_id, session=session
             )
         )
-        current_user_status = await chat_service.get_current_user_chat_room_status(
-            chat_room_id=room_id,
-            user_id=int(user_id),
-            session=session,
-        )
-        last_message = await chat_service.get_chat_room_last_message_preview(
-            chat_room_id=room_id,
-            session=session,
+        # The page is the newest messages (oldest first) in the same (created_at, id)
+        # order as ``get_chat_room_last_message_preview``, so its last item is the
+        # room's latest message; no extra query needed. Empty page = empty room.
+        last_message = (
+            LastMessagePreviewResponse(
+                message=messages[-1].message, created_at=messages[-1].created_at
+            )
+            if messages
+            else None
         )
         logger.info(
             "Chat history loaded room_id=%s messages=%d participants=%d",
