@@ -6,7 +6,7 @@ Called by the REST router (request-scoped sessions) and by WebSocket handlers
 
 from datetime import datetime, timedelta
 import os
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from models.chat import chatMessage, chatRoom, chatParticipant
@@ -18,6 +18,7 @@ from schemas.chat import (
     ChatParticipantResponse,
     ChatRoom,
     ChatMessageResponse,
+    ChatRoomUpdateRequest,
     LastMessagePreviewResponse,
     CurrentUserChatRoomStatusResponse,
 )
@@ -78,7 +79,7 @@ class ChatService:
                 chat_room_model, chat_participant_model
             )
         except Exception as e:
-            self.logger.error(f"Failed to create chat room: {str(e)}")
+            self.logger.debug("Failed to create chat room")
             raise
     
     async def get_chat_room_by_id(self, chat_room_id: int, session: AsyncSession):
@@ -92,7 +93,7 @@ class ChatService:
             chat_room = await chat_repository.get_chat_room_by_id(chat_room_id)
             return ChatRoom(chat_room_id=chat_room.chat_room_id, chat_room_name=chat_room.chat_room_name, created_at=chat_room.created_at)
         except Exception as e:
-            self.logger.error(f"Failed to get chat room by ID: {str(e)}")
+            self.logger.debug("Failed to get chat room by ID")
             raise
     
     async def get_all_user_chat_rooms(self, user_id: int, session: AsyncSession)-> List[chatRoom]:
@@ -102,7 +103,7 @@ class ChatService:
             rooms: List[chatRoom] = await chat_repository.get_all_user_chat_rooms(user_id=user_id)
             return rooms
         except Exception as e:
-            self.logger.error(f"Failed to get all user chat rooms: {str(e)}")
+            self.logger.debug("Failed to get all user chat rooms")
             raise
     
     async def get_chat_messages_by_chat_room_id(self, chat_room_id: int, session: AsyncSession) -> List[ChatMessageResponse]:
@@ -123,9 +124,103 @@ class ChatService:
                 for message in messages
             ]
         except Exception as e:
-            self.logger.error(f"Failed to get chat messages by chat room ID: {str(e)}")
+            self.logger.debug("Failed to get chat messages by chat room ID")
             raise
     
+    async def get_chat_messages_page(
+        self,
+        chat_room_id: int,
+        session: AsyncSession,
+        limit: int = 50,
+        before_message_id: Optional[int] = None,
+    ) -> Tuple[List[ChatMessageResponse], bool]:
+        """Return one page of a room's messages (oldest first) and whether older exist.
+
+        Args:
+            chat_room_id: Room to read.
+            session: Request-scoped DB session.
+            limit: Page size; the router validates 1..200.
+            before_message_id: Id of the oldest message the client has; None = newest page.
+
+        Returns:
+            ``(messages, has_more)``.
+
+        Raises:
+            ValueError: ``before_message_id`` is not a message of this room.
+        """
+        chat_repository = ChatRepository(session=session)
+        before = None
+        if before_message_id is not None:
+            before = await chat_repository.get_chat_message_in_room(
+                chat_room_id, before_message_id
+            )
+            if before is None:
+                raise ValueError("before must be a message id of this chat room")
+        messages, has_more = await chat_repository.get_chat_messages_page(
+            chat_room_id=chat_room_id, limit=limit, before=before
+        )
+        return [
+            ChatMessageResponse(
+                id=str(message.chat_message_id),
+                chat_room_id=str(message.chat_room_id),
+                user_id=message.user_id,
+                role=message.role or "user",
+                message=message.message,
+                created_at=message.created_at,
+                updated_at=message.updated_at,
+            )
+            for message in messages
+        ], has_more
+
+    async def leave_chat_room(
+        self, chat_room_id: int, user_id: int, session: AsyncSession
+    ) -> bool:
+        """Remove the user from the room; archive the room when they were the last member.
+
+        Returns:
+            True if the room was archived.
+
+        Raises:
+            ValueError: The user is not an active participant.
+        """
+        archived = await ChatRepository(session=session).leave_chat_room(
+            chat_room_id=chat_room_id, user_id=user_id
+        )
+        self.logger.info(
+            "User left chat room room_id=%s user_id=%s archived=%s",
+            chat_room_id,
+            user_id,
+            archived,
+        )
+        return archived
+
+    async def update_chat_room(
+        self, chat_room_id: int, update: ChatRoomUpdateRequest, session: AsyncSession
+    ) -> chatRoom:
+        """Rename a room and/or change its description.
+
+        The name is trimmed and must not be empty. An empty description clears it.
+        Membership is checked by the router (any active member may edit, since rooms
+        have no owner yet).
+
+        Raises:
+            ValueError: Nothing to update, or the name is blank.
+            sqlalchemy.exc.NoResultFound: The room does not exist.
+        """
+        values: dict = {}
+        if update.chat_room_name is not None:
+            name = update.chat_room_name.strip()
+            if not name:
+                raise ValueError("chat_room_name must not be empty")
+            values["chat_room_name"] = name
+        if update.description is not None:
+            values["description"] = update.description.strip() or None
+        if not values:
+            raise ValueError("Nothing to update")
+        return await ChatRepository(session=session).update_chat_room_details(
+            chat_room_id, values
+        )
+
     async def get_chat_room_participants(self, chat_room_id: int, session: AsyncSession) -> List[ChatParticipantResponse]:  
         """Get a room's participants enriched with auth-user profile data.
 
@@ -161,7 +256,7 @@ class ChatService:
                 for participant in participants
             ]
         except Exception as e:
-            self.logger.error(f"Failed to get chat room participants: {str(e)}")
+            self.logger.debug("Failed to get chat room participants")
             raise
 
     async def get_current_user_chat_room_status(
@@ -174,13 +269,61 @@ class ChatService:
 
         Returns:
             Status with ``is_member=False`` when the user has no participant row;
-            otherwise ``is_active`` follows the same rule as the participants list.
+            otherwise ``is_active`` is the membership flag (False only after leaving).
+
+        Used for the caller's own rooms and, on the profile page, for the profiled
+        user's rooms (``GET /chat/users/{id}/chat-rooms``); in both cases it means
+        membership, not presence.
+        Why not the participants-list rule (membership AND recent login): mixing in
+        presence labelled new users (no last_login yet) and long sessions as "left",
+        which is wrong now that leaving a room is a real action.
         """
         chat_repository: ChatRepository = ChatRepository(session=session)
         participant = await chat_repository.get_chat_room_participant_by_user_id(
             chat_room_id=chat_room_id,
             user_id=user_id,
         )
+        return self._status_from_participant(chat_room_id, user_id, participant)
+
+    async def get_current_user_chat_room_statuses(
+        self,
+        chat_room_ids: List[int],
+        user_id: int,
+        session: AsyncSession,
+    ) -> dict[int, CurrentUserChatRoomStatusResponse]:
+        """Get the user's membership status in several rooms with one query.
+
+        Same rule as ``get_current_user_chat_room_status``. Why: room lists called that
+        once per room, i.e. one remote DB round trip per room.
+
+        Args:
+            chat_room_ids: Rooms to report on.
+            user_id: User whose membership to read.
+            session: Request-scoped DB session.
+
+        Returns:
+            Status per room id; every id in ``chat_room_ids`` has an entry.
+        """
+        chat_repository: ChatRepository = ChatRepository(session=session)
+        rows = await chat_repository.get_participants_of_user_in_rooms(
+            user_id=user_id, chat_room_ids=chat_room_ids
+        )
+        by_room: dict[int, chatParticipant] = {}
+        for row in rows:
+            # Keep the first row per room, like the single-room lookup's ``.first()``.
+            by_room.setdefault(int(row.chat_room_id), row)
+        return {
+            room_id: self._status_from_participant(room_id, user_id, by_room.get(room_id))
+            for room_id in chat_room_ids
+        }
+
+    @staticmethod
+    def _status_from_participant(
+        chat_room_id: int,
+        user_id: int,
+        participant: chatParticipant | None,
+    ) -> CurrentUserChatRoomStatusResponse:
+        """Map a participant row (or None for "never a member") to the status schema."""
         if participant is None:
             return CurrentUserChatRoomStatusResponse(
                 user_id=user_id,
@@ -190,14 +333,11 @@ class ChatService:
                 joined_at=None,
                 left_at=None,
             )
-        profiles = await chat_repository.get_user_presence_by_ids([int(user_id)])
-        profile = profiles.get(int(user_id), {})
-        is_active = bool(participant.is_active) and _is_recent_login(profile.get("last_login"))
         return CurrentUserChatRoomStatusResponse(
             user_id=user_id,
             chat_room_id=chat_room_id,
             is_member=True,
-            is_active=is_active,
+            is_active=bool(participant.is_active),
             joined_at=participant.joined_at,
             left_at=participant.left_at,
         )
@@ -214,29 +354,19 @@ class ChatService:
             (errors are logged and swallowed so the history endpoint still works).
         """
         try:
-            self.logger.info(f"[last-message] service start room={chat_room_id}")
             chat_repository: ChatRepository = ChatRepository(session=session)
             latest = await chat_repository.get_latest_chat_message_by_chat_room_id(
                 chat_room_id=chat_room_id
             )
             if not latest:
-                self.logger.info(f"[last-message] service no-latest room={chat_room_id}")
                 return None
             preview = LastMessagePreviewResponse(
                 message=latest.message,
                 created_at=latest.created_at,
             )
-            self.logger.info(
-                f"[last-message] service preview room={chat_room_id} "
-                f"length={len(preview.message or '')} created_at={preview.created_at!r}"
-            )
-            # Message content may be private: DEBUG level only.
-            self.logger.debug(
-                f"[last-message] service preview text={preview.message!r}"
-            )
             return preview
         except Exception as e:
-            self.logger.error(f"Failed to get chat room last-message preview: {str(e)}")
+            self.logger.exception("Failed to get chat room last-message preview")
             return None
     
     async def create_chat_message(self, chat_message: ChatMessage, session: AsyncSession):
@@ -270,7 +400,7 @@ class ChatService:
             chat_message_created = await chat_repository.create_chat_message(chat_message_model)
             return chat_message_created
         except Exception as e:
-            self.logger.error(f"Failed to create chat message: {str(e)}")
+            self.logger.debug("Failed to create chat message")
             raise
     
     async def is_participant(
@@ -375,41 +505,46 @@ class ChatService:
                     # created_at/updated_at: model defaults (naive local time).
                 )
                 created = await chat_repository.create_chat_message(row)
-            # INFO logs ids and length only; content goes to DEBUG.
+            # Ids and length only: message text is never logged.
             self.logger.info(
-                "Message saved to DB for room %s | role=%s | user_id=%s | length=%s",
+                "Message saved room_id=%s role=%s length=%d",
                 chat_room_id,
                 role,
-                user_id,
                 len(content or ""),
             )
-            self.logger.debug("Saved message text: %r", content)
             return created
         except Exception as e:
-            self.logger.error("Failed to save message to DB: %s", e)
+            self.logger.debug("Failed to save message room_id=%s", chat_room_id)
             raise
     
     async def add_user_to_chat_room(self, chat_room_id: int, user_id: int, session: AsyncSession):
-        """Add a user to a room.
+        """Add a user to a room, or bring back a user who left it.
 
         Raises:
-            ValueError: If the user already has a participant row in the room.
+            ValueError: If the user is already an active participant of the room.
         """
-        # Note: the ValueError below is logged by the broad handler and re-raised
-        # unchanged; the router maps it to HTTP 400.
+        # Note: the ValueError below propagates unchanged; the router logs the one
+        # WARNING (no traceback) and maps it to HTTP 400.
         try:
             chat_repository: ChatRepository = ChatRepository(session=session)
             # Check if the user is already in the chat room
-            chat_participants = await chat_repository.get_chat_room_participants(chat_room_id=chat_room_id)
-            if chat_participants:
-                for chat_participant in chat_participants:
-                    if chat_participant.user_id == user_id:
-                        raise ValueError("User already in chat room")
+            existing = await chat_repository.get_chat_room_participant_by_user_id(
+                chat_room_id=chat_room_id, user_id=user_id
+            )
+            if existing is not None:
+                if existing.is_active:
+                    raise ValueError("User already in chat room")
+                # They left earlier: reuse their row instead of failing, so a member
+                # who left can be invited back (previously "already in chat room").
+                return await chat_repository.reactivate_participant(existing)
             chat_participant_model = chatParticipant(chat_room_id=chat_room_id, user_id=user_id)
             chat_participant_created = await chat_repository.create_chat_participant(chat_participant_model)
             return chat_participant_created
+        except ValueError:
+            # Expected business rejection (already a member): not an error here.
+            raise
         except Exception as e:
-            self.logger.error(f"Failed to add user to chat room: {str(e)}")
+            self.logger.debug("Failed to add user to chat room")
             raise
     
     async def update_chat_room_last_message(self, chat_room_id: int, message: str, user_id: int) -> chatRoom:
@@ -437,7 +572,7 @@ class ChatService:
                     message=message,
                 )
         except Exception as e:
-            self.logger.error(f"Failed to update chat room last message: {str(e)}")
+            self.logger.debug("Failed to update chat room last message")
             raise
     
     
