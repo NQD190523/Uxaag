@@ -27,13 +27,25 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
 # import-time messages use the shared handlers (CODING_CONVENTIONS 4a).
 setup_logging("api-gateway")
 
+from contextlib import asynccontextmanager  # noqa: E402
+
+from api.proxy import close_http_client  # noqa: E402
 from api.router import router as gateway_router  # noqa: E402
 from core.config import SERVICES  # noqa: E402
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """App lifespan: close the shared upstream HTTP client on shutdown."""
+    yield
+    await close_http_client()
+
 
 app = FastAPI(
     title="API Gateway",
     description="Central API Gateway routing to microservices",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 @app.get("/health")
 async def health():

@@ -5,6 +5,8 @@ Authenticates the caller (for protected services), rewrites the path according t
 response. Cross-service: calls whichever upstream service ``SERVICES`` maps to.
 """
 
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 import time
@@ -16,6 +18,36 @@ from shared.log_context import REQUEST_ID_HEADER, bind_user, get_request_id
 from shared.logger import get_logger
 
 logger = get_logger("api-gateway")
+
+# One client for the whole process. Why: a client per request opened a new TCP
+# connection to the upstream every time; a shared one keeps them alive and reuses them.
+# Timeouts are passed per request (they differ per service in services.yaml).
+_client: httpx.AsyncClient | None = None
+
+
+def get_http_client() -> httpx.AsyncClient:
+    """Return the shared upstream client, creating it on first use.
+
+    SECURITY: the client's cookie jar refuses every cookie. A shared client with the
+    default jar would store one user's ``Set-Cookie: refresh_token=...`` from auth and
+    add it to later requests from other users that carry no ``Cookie`` header
+    (session takeover). Set-Cookie headers still reach the browser, and the
+    browser's own ``Cookie`` header is still forwarded as a plain header.
+    """
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+        )
+    return _client
+
+
+async def close_http_client() -> None:
+    """Close the shared upstream client (called on gateway shutdown)."""
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
 
 # Request headers never forwarded upstream: hop-by-hop headers (httpx recomputes them)
 # and the identity headers, which only the gateway may set from the verified JWT.
@@ -118,44 +150,45 @@ async def proxy_request(request: Request, service: str) -> Response:
     started = time.perf_counter()
     # Log method + upstream path only (no headers, cookies or query string: they can carry tokens).
     logger.debug("Proxying request: method=%s url=%s", request.method, url.split("?", 1)[0])
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        try :
-            resp = await client.request(
-                method=request.method,
-                url=url,
-                headers=headers,
-                content=request.stream(),
-                # The query string is already part of `url`; do not pass `params` too.
-                # The Cookie header is forwarded above, so `cookies=` is not needed either.
-                follow_redirects=False,
-            )
+    client = get_http_client()
+    try :
+        resp = await client.request(
+            method=request.method,
+            timeout=timeout,
+            url=url,
+            headers=headers,
+            content=request.stream(),
+            # The query string is already part of `url`; do not pass `params` too.
+            # The Cookie header is forwarded above, so `cookies=` is not needed either.
+            follow_redirects=False,
+        )
 
-            proxy_response = StreamingResponse(
-                resp.aiter_bytes(),
-                status_code=resp.status_code,
-                media_type=resp.headers.get("content-type"),
-            )
+        proxy_response = StreamingResponse(
+            resp.aiter_bytes(),
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type"),
+        )
 
-            # multi_items() keeps repeated headers (e.g. several Set-Cookie) separate;
-            # append() adds each one instead of overwriting the previous value.
-            for name, value in resp.headers.multi_items():
-                if name.lower() in _RESPONSE_DROP_HEADERS:
-                    continue
-                proxy_response.headers.append(name, value)
-            return proxy_response
+        # multi_items() keeps repeated headers (e.g. several Set-Cookie) separate;
+        # append() adds each one instead of overwriting the previous value.
+        for name, value in resp.headers.multi_items():
+            if name.lower() in _RESPONSE_DROP_HEADERS:
+                continue
+            proxy_response.headers.append(name, value)
+        return proxy_response
 
-        except httpx.TimeoutException:
-            logger.warning(
-                "Upstream timeout: 504 service=%s timeout_s=%s duration_ms=%d",
-                prefix_name, timeout, (time.perf_counter() - started) * 1000,
-            )
-            raise HTTPException(status_code=504, detail="Upstream service timeout")
-        except httpx.RequestError as e:
-            # SECURITY: keep upstream hostnames/errors out of the client response.
-            # Log only the route prefix: ``service`` is the whole config dict here.
-            # Only the exception class is logged (its text may contain the upstream URL).
-            logger.error(
-                "Upstream request failed: 502 service=%s error=%s duration_ms=%d",
-                prefix_name, type(e).__name__, (time.perf_counter() - started) * 1000,
-            )
-            raise HTTPException(status_code=502, detail="Bad Gateway")
+    except httpx.TimeoutException:
+        logger.warning(
+            "Upstream timeout: 504 service=%s timeout_s=%s duration_ms=%d",
+            prefix_name, timeout, (time.perf_counter() - started) * 1000,
+        )
+        raise HTTPException(status_code=504, detail="Upstream service timeout")
+    except httpx.RequestError as e:
+        # SECURITY: keep upstream hostnames/errors out of the client response.
+        # Log only the route prefix: ``service`` is the whole config dict here.
+        # Only the exception class is logged (its text may contain the upstream URL).
+        logger.error(
+            "Upstream request failed: 502 service=%s error=%s duration_ms=%d",
+            prefix_name, type(e).__name__, (time.perf_counter() - started) * 1000,
+        )
+        raise HTTPException(status_code=502, detail="Bad Gateway")
