@@ -26,18 +26,20 @@ logger = get_logger("chat-service")
 from core.config import config
 from api.endpoints import router
 from api.websocket import router as websocket_router
+from db.database import warm_pool
 from db.redis_client import check_redis_connection, run_room_pubsub_listener
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """App lifespan: start/stop the Redis pub/sub listener.
+    """App lifespan: warm the DB pool, then start/stop the Redis pub/sub listener.
 
     Why: each worker process subscribes to the global chat-list channel and
     pushes updates to its own WebSocket clients, so list updates reach users
     connected to any worker.
     """
     logger.info("Chat service starting")
+    await warm_pool()
     await check_redis_connection()
     stop_event = asyncio.Event()
     # Background task; stop_event lets shutdown end the listener gracefully.
