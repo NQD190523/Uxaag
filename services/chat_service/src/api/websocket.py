@@ -13,7 +13,14 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from shared.log_context import bind_context, bind_user, reset_context
 from shared.logger import get_logger
+from shared.rate_limit import SlidingWindowLimiter
 
+from core.limits import (
+    CHAT_MAX_FRAME_CHARS,
+    CHAT_MAX_MESSAGE_CHARS,
+    CHAT_MSG_RATE,
+    CHAT_MSG_RATE_WINDOW_SECONDS,
+)
 from db.database import get_background_session
 from repositories.chat_repository import ChatRepository
 from services.chat_service import ChatService
@@ -25,7 +32,11 @@ from services.ws_auth import (
     extract_bearer_token,
 )
 from services.websocket_chat_actions import handle_ws_user_send_message
-from services.ws_payloads import coalesce_inbound_message_text, parse_is_model_prompt
+from services.ws_payloads import (
+    build_error_payload,
+    coalesce_inbound_message_text,
+    parse_is_model_prompt,
+)
 
 logger = get_logger("chat-service")
 
@@ -37,6 +48,19 @@ WS_CLOSE_UNAUTHORIZED = 4401
 chat_service = ChatService(logger=logger)
 
 router = APIRouter(prefix="/ws")
+
+
+async def _send_error_frame(websocket: WebSocket, chat_room_id: str, detail: str) -> None:
+    """Tell the sender one of their frames was refused (sender only, nothing persisted).
+
+    Failures are ignored: if the socket is already gone, the next receive ends the loop.
+    """
+    try:
+        await websocket.send_text(
+            build_error_payload(chat_room_id=chat_room_id, detail=detail)
+        )
+    except Exception as send_err:
+        logger.debug("Error frame not delivered error=%s", type(send_err).__name__)
 
 
 @router.websocket("/chat/{chat_room_id}")
@@ -59,8 +83,13 @@ async def websocket_chat_endpoint(
           ``is_model_prompt`` is true an LLM reply follows. Other actions and
           invalid JSON are ignored.
 
+    Limits (``core/limits.py``): a frame over ``CHAT_MAX_FRAME_CHARS`` or a message over
+    ``CHAT_MAX_MESSAGE_CHARS`` is refused, and a socket over ``CHAT_MSG_RATE`` messages per
+    window is throttled. Each refusal sends an ``error`` frame to the sender only and
+    nothing is stored or broadcast.
+
     Outbound frames (``action``): ``chat_message``, ``llm_reply``, ``llm_error``,
-    ``last_message_updated`` (payload builders live in ``services/ws_payloads.py``).
+    ``last_message_updated``, ``error`` (payload builders live in ``services/ws_payloads.py``).
 
     The handshake is always accepted first and rejections are sent as a close frame
     (browsers only see the close code/reason after a completed handshake; closing
@@ -147,6 +176,10 @@ async def websocket_chat_endpoint(
         close_code = 1000  # default if the loop ends without a more specific code
         logger.info("WebSocket connected room_id=%s user_id=%s", chat_room_id, user_id)
 
+        # Per-connection message budget (SECURITY: stops one socket flooding a room).
+        # Created per socket, so a reconnect gets a fresh budget.
+        msg_limiter = SlidingWindowLimiter(CHAT_MSG_RATE, CHAT_MSG_RATE_WINDOW_SECONDS)
+
         while True:
             try:
                 data = await websocket.receive_text()
@@ -155,6 +188,19 @@ async def websocket_chat_endpoint(
                     close_code = 1000
                     websocket_service.disconnect(websocket, chat_room_id)
                     break
+
+                # Size check before json.loads so an oversized frame is never parsed.
+                # Only the length is logged, never the content.
+                if len(data) > CHAT_MAX_FRAME_CHARS:
+                    logger.warning(
+                        "WebSocket frame rejected room_id=%s reason=too_large length=%d",
+                        chat_room_id,
+                        len(data),
+                    )
+                    await _send_error_frame(
+                        websocket, chat_room_id, "Message is too large."
+                    )
+                    continue
 
                 try:
                     # Frames are best-effort JSON; bad frames are skipped, not fatal.
@@ -172,6 +218,30 @@ async def websocket_chat_endpoint(
 
                 content = coalesce_inbound_message_text(message)
                 if not content:
+                    continue
+
+                if len(content) > CHAT_MAX_MESSAGE_CHARS:
+                    logger.warning(
+                        "WebSocket message rejected room_id=%s reason=too_long length=%d",
+                        chat_room_id,
+                        len(content),
+                    )
+                    await _send_error_frame(
+                        websocket, chat_room_id, "Message is too long."
+                    )
+                    continue
+
+                if not msg_limiter.allow("msg"):
+                    logger.warning(
+                        "WebSocket message rate limited room_id=%s user_id=%s",
+                        chat_room_id,
+                        user_id,
+                    )
+                    await _send_error_frame(
+                        websocket,
+                        chat_room_id,
+                        "You are sending messages too fast. Slow down.",
+                    )
                     continue
 
                 # SECURITY: membership was checked at the handshake, but the user may have
@@ -220,6 +290,7 @@ async def websocket_chat_endpoint(
                         raw_token=raw_token,
                         chat_service=chat_service,
                         is_model_prompt=is_model_prompt,
+                        sender_socket=websocket,
                     )
                 finally:
                     # Back to the connection's request id for the next frame.

@@ -231,6 +231,10 @@ def endpoints(monkeypatch):
         JWT_ALGORITHM="HS256",
         ACCESS_TOKEN_EXPIRE_MINUTES=30,
         REFRESH_TOKEN_EXPIRE_DAYS=7,
+        # Login/register rate limits (api/endpoints.py reads them at import).
+        LOGIN_RATE_PER_EMAIL=10,
+        LOGIN_RATE_PER_IP=30,
+        REGISTER_RATE_PER_IP=5,
     )
     db = types.ModuleType("db.database")
 

@@ -25,4 +25,6 @@ ENV PYTHONPATH=/app/services/chat_service/src
 
 EXPOSE 8005
 
-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8005", "--app-dir", "src"]
+# --ws-max-size: largest WebSocket message in bytes. Shell form so CHAT_WS_MAX_BYTES from
+# the container env applies (default 65536); exec keeps uvicorn as PID 1 for signals.
+CMD exec python -m uvicorn main:app --host 0.0.0.0 --port 8005 --app-dir src --ws-max-size "${CHAT_WS_MAX_BYTES:-65536}"

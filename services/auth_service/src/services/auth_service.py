@@ -18,7 +18,7 @@ from repositories.user_repository import UserRepository
 from repositories.refresh_token_repository import RefreshTokenRepository
 from models.user import User
 from .base_service import BaseService
-from core.security import SecurityUtil
+from core.security import SecurityUtil, hash_password_async, verify_password_async
 from schemas.auth_schema import TokenResponse, UserRegistration, UserLogin, UserProfile, AuthResponse
 
 
@@ -112,7 +112,8 @@ class AuthService(BaseService):
                 raise ValueError("Email is already registered")
             
             # SECURITY: SHA-256 pre-hash + bcrypt; the plain password is never stored or logged.
-            hashed_password = SecurityUtil.hash_password(registration_data.password)
+            # Off the event loop and under the bcrypt concurrency cap (core.security).
+            hashed_password = await hash_password_async(registration_data.password)
             
             # Ensure security_util is available
             if not self.security_util:
@@ -247,7 +248,8 @@ class AuthService(BaseService):
             raise ValueError("Invalid email or password")
 
         # SECURITY: same generic error as for an unknown email (see docstring).
-        is_valid = self.security_util.verify_password(login_data.password, db_user.hashed_password)
+        # Off the event loop and under the bcrypt concurrency cap (core.security).
+        is_valid = await verify_password_async(login_data.password, db_user.hashed_password)
         if not is_valid:
             self.log_warning("Login rejected reason=%s", "invalid_password")
             raise ValueError("Invalid email or password")

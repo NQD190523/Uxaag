@@ -142,6 +142,29 @@ def build_llm_reply_payload(
     )
 
 
+def build_error_payload(*, chat_room_id: str, detail: str) -> str:
+    """Build the ``error`` frame sent to the sender when their frame was refused.
+
+    Used for frames that are too large, messages that are too long and senders over
+    the per-socket rate limit. The frontend (``ChatInterface.tsx``) shows ``detail`` as an
+    error toast and never renders the frame as a chat bubble.
+
+    Payload: ``action="error"``, ``chat_room_id``, ``detail`` (user-safe text, never
+    echoes the rejected content).
+
+    Returns:
+        The JSON string to send over the socket.
+    """
+    return json.dumps(
+        {
+            "action": "error",
+            "chat_room_id": chat_room_id,
+            "detail": detail,
+        },
+        ensure_ascii=False,
+    )
+
+
 def build_llm_error_payload(*, chat_room_id: str, detail: str) -> str:
     """Build the ``llm_error`` frame sent when the assistant could not answer.
 

@@ -12,9 +12,10 @@ cannot answer; bug D1).
 Errors are raised as ``HTTPException`` by the service layer (400/404/409/413/422/502/503).
 """
 
+import asyncio
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from shared.logger import get_logger
 
 from api.dependencies import require_room_member
@@ -35,7 +36,7 @@ from schemas.document import (
     SaveMarkdownResponse,
 )
 from services.collab_key import room_collab_key
-from services.document_converter import LightweightPdfMarkdownConverter
+from services.document_converter import LightweightPdfMarkdownConverter, PdfPageLimitError
 from services.markdown_store import MarkdownFileStore
 
 # Module-level singletons: both are stateless apart from the shared on-disk storage root.
@@ -45,9 +46,13 @@ md_store = MarkdownFileStore()
 logger = get_logger("document-service")
 
 
-def _room_tree(chat_room_id: int) -> FileNode:
-    """Build the room's current file tree as a ``FileNode`` (returned by every mutating endpoint)."""
-    return FileNode.model_validate(md_store.build_tree(chat_room_id))
+async def _room_tree(chat_room_id: int) -> FileNode:
+    """Build the room's current file tree as a ``FileNode`` (returned by every mutating endpoint).
+
+    The walk is blocking disk I/O, so it runs in a worker thread to keep the event loop free.
+    """
+    tree = await asyncio.to_thread(md_store.build_tree, chat_room_id)
+    return FileNode.model_validate(tree)
 
 
 @router.post("/chat-room/{chat_room_id}/convert-pdf", response_model=PdfToMarkdownResponse)
@@ -69,18 +74,25 @@ async def convert_pdf(
     missing).
     """
     # Outcome and duration are logged by the converter ("PDF converted ...").
-    result = await converter.convert_pdf_to_markdown(
-        chat_room_id=chat_room_id,
-        upload_file=file,
-        folder=folder,
-    )
+    try:
+        result = await converter.convert_pdf_to_markdown(
+            chat_room_id=chat_room_id,
+            upload_file=file,
+            folder=folder,
+        )
+    except PdfPageLimitError as exc:
+        # Page count is a number only; the PDF's content is never echoed.
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"PDF has too many pages. Maximum is {exc.max_pages}.",
+        ) from exc
     return PdfToMarkdownResponse(
         success=True,
         chat_room_id=chat_room_id,
         source_pdf_path=result.source_pdf_path,
         markdown_path=result.markdown_path,
         markdown=result.markdown,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -100,7 +112,7 @@ async def init_chat_room_folder(chat_room_id: int, x_user_id: str = Depends(requ
         success=True,
         chat_room_id=chat_room_id,
         folder_path=folder_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -114,7 +126,7 @@ async def list_markdown_files(chat_room_id: int, x_user_id: str = Depends(requir
     files and folders (not only ``.md``), unlike ``/tree``.
     Errors: 400 if ``chat_room_id`` is not positive.
     """
-    files = md_store.list_entries(chat_room_id)
+    files = await asyncio.to_thread(md_store.list_entries, chat_room_id)
     return ListMarkdownFilesResponse(
         success=True,
         chat_room_id=chat_room_id,
@@ -131,8 +143,7 @@ async def get_folder_tree(chat_room_id: int, x_user_id: str = Depends(require_ro
     Returns: ``FileNode`` (folders plus ``.md`` files only).
     Errors: 400 if ``chat_room_id`` is not positive.
     """
-    tree = md_store.build_tree(chat_room_id)
-    return FileNode.model_validate(tree)
+    return await _room_tree(chat_room_id)
 
 
 
@@ -148,7 +159,7 @@ async def read_markdown_file(
     Returns: ``ReadMarkdownResponse`` with the file content.
     Errors: 400 (not ``.md`` / path traversal / absolute path), 404 (file missing).
     """
-    content = md_store.read_markdown(chat_room_id, relative_path)
+    content = await asyncio.to_thread(md_store.read_markdown, chat_room_id, relative_path)
     return ReadMarkdownResponse(
         success=True,
         chat_room_id=chat_room_id,
@@ -172,7 +183,10 @@ async def save_markdown_file(
     Returns: ``SaveMarkdownResponse`` with the saved path and the updated tree.
     Errors: 400 (not ``.md`` / invalid path). Missing parent folders are created.
     """
-    saved = md_store.write_markdown(chat_room_id, relative_path, request.content)
+    # Quota refusals (409 / 413) are raised by the store as HTTPException.
+    saved = await asyncio.to_thread(
+        md_store.write_markdown, chat_room_id, relative_path, request.content
+    )
     # Path and size only; the Markdown content itself is never logged.
     logger.info(
         "File saved: chat_room_id=%s path=%s chars=%d",
@@ -184,7 +198,7 @@ async def save_markdown_file(
         success=True,
         chat_room_id=chat_room_id,
         relative_path=saved.relative_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -208,7 +222,7 @@ async def create_folder(
         success=True,
         chat_room_id=chat_room_id,
         relative_path=created.relative_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -226,7 +240,9 @@ async def create_markdown_file(
     Returns: ``CreateMarkdownFileResponse`` with the new path and the updated tree.
     Errors: 400 (bad filename/folder), 409 (path already exists).
     """
-    created = md_store.create_markdown_in_folder(
+    # Quota refusals (409 / 413) are raised by the store as HTTPException.
+    created = await asyncio.to_thread(
+        md_store.create_markdown_in_folder,
         chat_room_id,
         folder=request.folder,
         filename=request.filename,
@@ -237,7 +253,7 @@ async def create_markdown_file(
         success=True,
         chat_room_id=chat_room_id,
         relative_path=created.relative_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -269,7 +285,7 @@ async def rename_entry(
         chat_room_id=chat_room_id,
         from_path=request.from_path,
         to_path=renamed.relative_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 
@@ -292,7 +308,7 @@ async def delete_entry(
         success=True,
         chat_room_id=chat_room_id,
         relative_path=relative_path,
-        tree=_room_tree(chat_room_id),
+        tree=await _room_tree(chat_room_id),
     )
 
 

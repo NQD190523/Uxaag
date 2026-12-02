@@ -6,13 +6,57 @@ handled by ``redis_client.run_room_pubsub_listener``, which sends them only to
 members of the updated room (``services/room_list_fanout.py``).
 """
 
-from typing import Dict, Optional, Set, Tuple
+import asyncio
+from typing import Dict, List, Optional, Set, Tuple
 
 from fastapi import WebSocket
 
 from shared.logger import get_logger
 
+from core.limits import send_timeout_seconds
+
 logger = get_logger("chat-service")
+
+# Close codes for a socket dropped by the server: 1013 (try again later) for a send that
+# timed out (slow reader), 1011 (internal error) for any other send failure.
+_CLOSE_SLOW = 1013
+_CLOSE_ERROR = 1011
+
+
+async def _send_with_timeout(socket: WebSocket, message: str) -> bool:
+    """Send one text frame, giving up after ``CHAT_WS_SEND_TIMEOUT_SECONDS``.
+
+    Why: a client that stops reading fills its TCP buffer, and an unbounded ``send_text``
+    would stall every other recipient of the broadcast. A failed socket is closed
+    best-effort (bounded by the same timeout, errors ignored); the caller unregisters it.
+
+    Args:
+        socket: Target connection (already accepted).
+        message: Serialized JSON text frame.
+
+    Returns:
+        True if the frame was sent; False if the send timed out or raised.
+    """
+    timeout = send_timeout_seconds()
+    try:
+        await asyncio.wait_for(socket.send_text(message), timeout=timeout)
+        return True
+    except Exception as e:
+        slow = isinstance(e, asyncio.TimeoutError)
+        logger.warning(
+            "Socket send failed, dropping it reason=%s",
+            "timeout" if slow else type(e).__name__,
+        )
+        try:
+            await asyncio.wait_for(
+                socket.close(code=_CLOSE_SLOW if slow else _CLOSE_ERROR),
+                timeout=timeout,
+            )
+        except Exception:
+            # Already closed, or the transport is gone: nothing more to tell the peer.
+            pass
+        return False
+
 
 class WebSocketService:
     """Registry of live WebSocket connections keyed by room id."""
@@ -82,16 +126,13 @@ class WebSocketService:
             logger.debug("Broadcast skipped: no sockets room_id=%s", key)
             return
 
-        # Make a copy to avoid modification during iteration
+        # Copy first: the sends await, and other tasks may change the set meanwhile.
         connections = list(self.active_connections[key])
-        disconnected = []
-
-        for connection in connections:
-            try:
-                await connection.send_text(message)
-            except Exception as e:
-                logger.warning("Socket send failed, dropping it room_id=%s error=%s", key, type(e).__name__)
-                disconnected.append(connection)
+        # Concurrent sends: one slow socket delays only itself, not the others.
+        results = await asyncio.gather(
+            *(_send_with_timeout(connection, message) for connection in connections)
+        )
+        disconnected = [conn for conn, ok in zip(connections, results) if not ok]
 
         # Clean up dead connections
         for conn in disconnected:
@@ -157,21 +198,22 @@ class WebSocketService:
         Returns:
             Number of sockets the frame was sent to.
         """
-        delivered = 0
-        dead: list[Tuple[WebSocket, str]] = []
         # Snapshot: sends await, and connects/disconnects may change the dicts meanwhile.
+        targets: List[Tuple[WebSocket, str]] = []
         for room_key, sockets in list(self.active_connections.items()):
             for socket in list(sockets):
-                if self.socket_users.get(socket) not in user_ids:
-                    continue
-                try:
-                    await socket.send_text(message)
-                    delivered += 1
-                except Exception as e:
-                    logger.warning("Socket send failed, dropping it room_id=%s error=%s", room_key, type(e).__name__)
-                    dead.append((socket, room_key))
-        for socket, room_key in dead:
-            self.disconnect(socket, room_key)
+                if self.socket_users.get(socket) in user_ids:
+                    targets.append((socket, room_key))
+        # Concurrent sends with a per-socket timeout (see _send_with_timeout).
+        results = await asyncio.gather(
+            *(_send_with_timeout(socket, message) for socket, _ in targets)
+        )
+        delivered = 0
+        for (socket, room_key), ok in zip(targets, results):
+            if ok:
+                delivered += 1
+            else:
+                self.disconnect(socket, room_key)
         logger.debug("Member broadcast done delivered=%d", delivered)
         return delivered
 

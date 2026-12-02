@@ -24,7 +24,15 @@ class Setting(BaseSettings):
     # tuples); pydantic parses the env-var strings with int().
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-    
+    # Attempts per 60 s window for brute-force protection (0 = off). Checked before any
+    # bcrypt or DB work (api/endpoints.py). The per-IP limits are OFF by default: login and
+    # signup reach the gateway from the Next.js server, so every user shares that server's
+    # IP and a per-IP limit would throttle the whole site. Enable them only once the real
+    # browser IP is forwarded in a trusted way.
+    LOGIN_RATE_PER_EMAIL: int = 10
+    LOGIN_RATE_PER_IP: int = 0
+    REGISTER_RATE_PER_IP: int = 0
+
     # Reads auth_service/.env (src/core/config.py -> parents[2] is the service root);
     # unknown keys are ignored.
     model_config = SettingsConfigDict(

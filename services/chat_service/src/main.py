@@ -107,10 +107,15 @@ async def health_check():
 if __name__ == "__main__":
     import uvicorn
 
+    from core.limits import CHAT_WS_MAX_BYTES
+
     uvicorn.run(
         app,
         host="0.0.0.0",
         port=8005,
+        # Largest WebSocket message in bytes (uvicorn default is 16 MiB); a bigger frame
+        # closes the socket before the app sees it. CHAT_WS_MAX_BYTES, default 65536.
+        ws_max_size=CHAT_WS_MAX_BYTES,
         # log_config=None: keep the handlers installed by setup_logging; uvicorn
         # would otherwise replace them with its own.
         log_config=None,

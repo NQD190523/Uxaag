@@ -7,7 +7,23 @@ and the ``model_rebuild()`` calls at the bottom.
 
 from __future__ import annotations
 
+import os
+
 from pydantic import BaseModel, Field
+
+
+def _env_int(name: str, default: int) -> int:
+    """Return a positive int from the environment, or ``default`` if unset/invalid."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Largest Markdown body accepted by save/create (characters; pydantic rejects larger with 422).
+# Read at import: the schema limit has to be a constant for pydantic's max_length.
+MAX_MARKDOWN_CHARS = _env_int("MAX_MARKDOWN_CHARS", 1_048_576)
 
 
 class PdfToMarkdownResponse(BaseModel):
@@ -42,8 +58,11 @@ class ReadMarkdownResponse(BaseModel):
 
 
 class SaveMarkdownRequest(BaseModel):
-    """Request body for saving a Markdown file (full content, overwrites)."""
-    content: str
+    """Request body for saving a Markdown file (full content, overwrites).
+
+    ``content`` is capped at ``MAX_MARKDOWN_CHARS``; a longer body gets 422.
+    """
+    content: str = Field(..., max_length=MAX_MARKDOWN_CHARS)
 
 
 class SaveMarkdownResponse(BaseModel):
@@ -86,7 +105,11 @@ class CreateMarkdownFileRequest(BaseModel):
         description="Parent folder path under room root, e.g. Hello or projects/docs (no leading slash)",
     )
     filename: str = Field(..., min_length=1, description="File name only, must end with .md")
-    content: str = Field(default="", description="Initial markdown body")
+    content: str = Field(
+        default="",
+        max_length=MAX_MARKDOWN_CHARS,
+        description="Initial markdown body",
+    )
 
 
 class CreateMarkdownFileResponse(BaseModel):

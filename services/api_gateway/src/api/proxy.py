@@ -32,6 +32,8 @@ _REQUEST_DROP_HEADERS = frozenset(
         "x-internal-secret",
         # Re-added once from the gateway's own (validated) request id, never duplicated.
         "x-request-id",
+        # Only the gateway may say which client IP it saw (auth rate limits key on it).
+        "x-client-ip",
     }
 )
 
@@ -59,7 +61,8 @@ async def proxy_request(request: Request, service: str) -> Response:
     public prefix, forward headers (dropping any client-sent ``x-user-id`` / ``x-user-email`` and
     injecting them from the verified JWT claims; dropping any client-sent
     ``x-internal-secret`` and adding the gateway's own when ``INTERNAL_SERVICE_SECRET``
-    is set), stream back.
+    is set; dropping any client-sent ``x-client-ip`` and setting it from the socket peer),
+    stream back.
 
     Args:
         request: Incoming request (method, path, query, headers, cookies, body).
@@ -124,6 +127,11 @@ async def proxy_request(request: Request, service: str) -> Response:
 
     # Forward the request id so downstream services log under the same id.
     headers[REQUEST_ID_HEADER] = get_request_id()
+
+    # SECURITY: the client IP is the gateway's own socket peer, never a client header
+    # (x-client-ip is dropped above). auth-service uses it for per-IP rate limits.
+    if request.client and request.client.host:
+        headers["x-client-ip"] = request.client.host
 
     timeout = service.get("timeout", 30)
     prefix_name = service.get("prefix")

@@ -20,7 +20,16 @@ from pathlib import Path
 from fastapi import HTTPException, status
 from shared.logger import get_logger
 
+from services.room_quota import (
+    RoomFileLimitError,
+    RoomStorageLimitError,
+    enforce_room_quota,
+)
+
 logger = get_logger("document-service")
+
+# Bytes read from a file to find its front-matter ``title:`` (see ``_markdown_title``).
+_TITLE_READ_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -125,7 +134,12 @@ class MarkdownFileStore:
         """
         title = path.stem
         try:
-            content = path.read_text(encoding="utf-8")
+            # Why only the head: the tree is built for every room listing, and a front
+            # matter ``title:`` is always near the top. Reading the whole file made each
+            # listing cost grow with the size of every document.
+            with path.open("rb") as fh:
+                head = fh.read(_TITLE_READ_BYTES)
+            content = head.decode("utf-8", errors="ignore")
             if content.startswith("---"):
                 for line in content.splitlines()[1:]:
                     if line.strip() == "---":
@@ -257,7 +271,8 @@ class MarkdownFileStore:
             Descriptor of the created file.
 
         Raises:
-            HTTPException: 400 (bad filename/folder), 409 (something already exists there).
+            HTTPException: 400 (bad filename/folder), 409 (something already exists there,
+                or the room has too many files), 413 (room storage limit).
         """
         name = filename.strip()
         if "/" in name or "\\" in name:
@@ -283,19 +298,39 @@ class MarkdownFileStore:
                 detail="A file or folder already exists at this path.",
             )
 
+        body = content or ""
+        self._enforce_quota(room_root, path, body)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content or "", encoding="utf-8")
+        path.write_text(body, encoding="utf-8")
         return MarkdownFile(
             relative_path=str(path.relative_to(room_root)).replace("\\", "/"),
             absolute_path=str(path),
             entry_type="file",
         )
 
+    @staticmethod
+    def _enforce_quota(room_root: Path, path: Path, body: str) -> None:
+        """Map a room-quota refusal to HTTP: 409 for too many files, 413 for too many bytes.
+
+        Raises:
+            HTTPException: 409 (file cap) or 413 (storage cap).
+        """
+        try:
+            # Size is the UTF-8 byte length, since the limit is on disk bytes.
+            enforce_room_quota(room_root, path, len(body.encode("utf-8")))
+        except RoomFileLimitError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except RoomStorageLimitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)
+            ) from exc
+
     def write_markdown(self, chat_room_id: int, relative_path: str, content: str) -> MarkdownFile:
         """Create or overwrite a Markdown file (parent folders are created).
 
         Raises:
-            HTTPException: 400 if the path is invalid or not ``.md``.
+            HTTPException: 400 if the path is invalid or not ``.md``; 409 if the room has
+                too many files (new file only); 413 if the room storage limit would be exceeded.
         """
         path = self._resolve_relative(chat_room_id, relative_path)
         room_root = self._room_root(chat_room_id)
@@ -304,8 +339,10 @@ class MarkdownFileStore:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Only .md files are supported for write.",
             )
+        body = content or ""
+        self._enforce_quota(room_root, path, body)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content or "", encoding="utf-8")
+        path.write_text(body, encoding="utf-8")
         return MarkdownFile(
             relative_path=str(path.relative_to(room_root)).replace("\\", "/"),
             absolute_path=str(path),

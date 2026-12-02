@@ -4,6 +4,8 @@ Password hashing (SHA-256 pre-hash + bcrypt), JWT access-token creation/verifica
 and opaque refresh-token generation. Used by ``AuthService`` and the auth router.
 """
 
+import asyncio
+import os
 import secrets
 from datetime import datetime, timedelta
 import hashlib
@@ -15,6 +17,63 @@ from jwt import InvalidTokenError
 from shared.logger import get_logger
 
 logger = get_logger("auth-service")
+
+
+def _env_int(name: str, default: int) -> int:
+    """Return a positive int from the environment, or ``default`` if unset/invalid."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# bcrypt is CPU-heavy (about 0.2-0.3 s per call at the default cost). Running it in a worker
+# thread keeps the event loop free; this semaphore caps how many run at once so a burst of
+# logins cannot starve the thread pool. Created at import (read once per process).
+_BCRYPT_SEMAPHORE = asyncio.Semaphore(_env_int("BCRYPT_MAX_CONCURRENT", 4))
+
+
+def _sha256_digest(password: str) -> bytes:
+    """Return the 32-byte SHA-256 digest of a password (bcrypt's 72-byte input limit guard)."""
+    return hashlib.sha256(password.encode("utf-8")).digest()
+
+
+async def hash_password_async(password: str) -> str:
+    """Hash a password with bcrypt in a worker thread (same scheme as ``SecurityUtil.hash_password``).
+
+    Args:
+        password: Plain-text password.
+
+    Returns:
+        The bcrypt hash as a UTF-8 string.
+    """
+    async with _BCRYPT_SEMAPHORE:
+        return await asyncio.to_thread(SecurityUtil.hash_password, password)
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """Check a password against a stored hash in a worker thread (same scheme as ``verify_password``).
+
+    Errors (malformed hash, etc.) are treated as a mismatch, as in the sync version.
+
+    Args:
+        plain_password: Password supplied by the user.
+        hashed_password: Stored bcrypt hash.
+
+    Returns:
+        True on match, False otherwise.
+    """
+
+    def _check() -> bool:
+        """Run the bcrypt comparison; any failure means no match."""
+        try:
+            return bcrypt.checkpw(_sha256_digest(plain_password), hashed_password.encode("utf-8"))
+        except Exception:
+            return False
+
+    async with _BCRYPT_SEMAPHORE:
+        return await asyncio.to_thread(_check)
 
 
 class SecurityUtil:

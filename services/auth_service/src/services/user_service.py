@@ -6,14 +6,12 @@ by ``api/user.py``; talks to the DB only through ``UserRepository``. Raises
 """
 
 from typing import Any, List
-import hashlib
-import bcrypt
 
 from repositories.refresh_token_repository import RefreshTokenRepository
 from repositories.user_repository import UserRepository
 from models.user import User
 from shared.logger import get_logger
-from core.security import SecurityUtil
+from core.security import hash_password_async, verify_password_async
 
 from schemas.auth_schema import MatchingUsersResponse, PasswordChangeRequest, UserProfile, UserProfileUpdate
 
@@ -138,14 +136,14 @@ async def change_user_password(user_id: int, request: PasswordChangeRequest, ses
     if not user:
         raise ValueError("User not found")
 
-    # SECURITY: same pre-hash scheme as SecurityUtil (SHA-256 digest, then bcrypt).
-    sha256_hash = hashlib.sha256(request.current_password.encode("utf-8")).digest()
-    if not bcrypt.checkpw(sha256_hash, user.hashed_password.encode("utf-8")):
+    # SECURITY: same pre-hash scheme as SecurityUtil (SHA-256 digest, then bcrypt), run
+    # in a worker thread under the bcrypt concurrency cap.
+    if not await verify_password_async(request.current_password, user.hashed_password):
         raise ValueError("Current password is incorrect")
 
     await user_repository.update_user(
         user_id,
-        {"hashed_password": SecurityUtil.hash_password(request.new_password)},
+        {"hashed_password": await hash_password_async(request.new_password)},
     )
 
     # SECURITY: invalidate all sessions that could refresh with the old credentials.

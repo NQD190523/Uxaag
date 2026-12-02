@@ -43,6 +43,21 @@ def test_all_names_taken():
         _save(lambda r: httpx.Response(409, json={}))
 
 
+def test_room_file_cap_stops_at_once():
+    """A 409 for the room's file cap is not retried under other names."""
+    tried = []
+
+    def handler(request):
+        tried.append(1)
+        return httpx.Response(
+            409, json={"detail": "This room has reached the maximum number of files."}
+        )
+
+    with pytest.raises(DocumentSaveError, match="maximum number of files"):
+        _save(handler)
+    assert len(tried) == 1
+
+
 @pytest.mark.parametrize("status, exc", [(401, GatewayAuthError), (403, RoomAccessDenied), (400, DocumentSaveError)])
 def test_save_errors(status, exc):
     with pytest.raises(exc):

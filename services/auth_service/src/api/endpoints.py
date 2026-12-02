@@ -8,10 +8,13 @@ authentication where needed (``/me`` verifies the Bearer JWT, ``/refresh`` uses 
 HttpOnly refresh-token cookie). Business logic lives in ``AuthService``.
 """
 
+import math
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from shared.log_context import bind_user
 from shared.logger import get_logger
+from shared.rate_limit import SlidingWindowLimiter
 from schemas.auth_schema import UserRegistration, UserLogin, AuthResponse
 from db.database import get_async_session
 from services.auth_service import AuthService
@@ -40,6 +43,50 @@ auth_service: AuthService = AuthService(
 # access token's ``expires_in``, or the browser drops the cookie after minutes.
 REFRESH_COOKIE_MAX_AGE = setting.REFRESH_TOKEN_EXPIRE_DAYS * 86400
 
+# Brute-force limits (60 s window). Per-process: with several workers the effective limit
+# is multiplied by the worker count (see shared.rate_limit). Checked before any bcrypt or
+# DB work, so a flood of attempts costs little.
+_login_email_limiter = SlidingWindowLimiter(setting.LOGIN_RATE_PER_EMAIL, 60.0)
+_login_ip_limiter = SlidingWindowLimiter(setting.LOGIN_RATE_PER_IP, 60.0)
+_register_ip_limiter = SlidingWindowLimiter(setting.REGISTER_RATE_PER_IP, 60.0)
+
+
+def _client_ip(request: Request) -> str:
+    """Return the caller's IP as seen by the gateway.
+
+    The gateway sets ``x-client-ip`` from its socket peer and drops any client-sent copy,
+    so the header is trustworthy only when callers cannot bypass the gateway, i.e. with
+    ``INTERNAL_SERVICE_SECRET`` set (GatewaySecretMiddleware). Falls back to the socket
+    peer when the header is absent (direct calls in dev/tests). NOTE: for browser logins
+    the gateway's peer is the Next.js server, which is why per-IP limits default to off.
+    """
+    forwarded = (request.headers.get("x-client-ip") or "").strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def _raise_if_rate_limited(limiter: SlidingWindowLimiter, key: str, scope: str) -> None:
+    """Record one attempt for ``key``; raise 429 with ``Retry-After`` if over the limit.
+
+    Args:
+        limiter: The limiter for this scope (email, IP, ...).
+        key: Normalized identity (lower-case email or client IP).
+        scope: Short label for logs only. The key itself (an email or IP) is never logged.
+
+    Raises:
+        HTTPException: 429 when the key is over its limit.
+    """
+    if limiter.allow(key):  # a limiter built with limit 0 always allows ("off")
+        return
+    retry_after = max(1, math.ceil(limiter.retry_after(key)))
+    logger.warning("Auth rate limit hit: scope=%s retry_after=%d", scope, retry_after)
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many attempts, try again later.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
 # Create router
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -49,6 +96,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 async def register_user(
     user: UserRegistration,
     response: Response,
+    request: Request,
     session=Depends(get_async_session),
 ):
     """
@@ -58,7 +106,9 @@ async def register_user(
     Body: ``UserRegistration`` (email, password >= 8 chars, optional full_name).
     Response: 201 ``AuthResponse`` with user profile and token pair; the refresh token
     is also set as an HttpOnly cookie on the injected FastAPI ``Response``.
-    Errors: 400 if validation fails or the email exists, 500 on unexpected failure.
+    Errors: 400 if validation fails or the email exists, 429 if the client IP exceeds
+    ``REGISTER_RATE_PER_IP`` per minute (checked before any DB or bcrypt work), 500 on
+    unexpected failure.
 
     Register a new user with email and password.
     
@@ -79,6 +129,8 @@ async def register_user(
     Raises:
         HTTPException: 400 if email exists, 500 if registration fails
     """
+    # Rate limit first: a refused call must not reach the DB or bcrypt.
+    _raise_if_rate_limited(_register_ip_limiter, _client_ip(request), "register_ip")
     try:
         # Delegate to AuthService for registration logic
         auth_result = await auth_service.register_user(user, session)
@@ -118,7 +170,12 @@ async def register_user(
 
 
 @router.post("/login", response_model=AuthResponse)
-async def login_user(user: UserLogin, response: Response, session=Depends(get_async_session)):
+async def login_user(
+    user: UserLogin,
+    response: Response,
+    request: Request,
+    session=Depends(get_async_session),
+):
     """
     POST /api/v1/auth/login (gateway: POST /auth/login)
 
@@ -127,6 +184,8 @@ async def login_user(user: UserLogin, response: Response, session=Depends(get_as
     Response: 200 ``AuthResponse`` with profile and token pair; sets the HttpOnly
     ``refresh_token`` cookie.
     Errors: 401 for invalid credentials or a disabled account (any ValueError),
+    429 when the email exceeds ``LOGIN_RATE_PER_EMAIL`` or the client IP exceeds
+    ``LOGIN_RATE_PER_IP`` per minute (checked before any DB or bcrypt work),
     500 on unexpected failure.
 
     Login a user with email and password.
@@ -137,6 +196,11 @@ async def login_user(user: UserLogin, response: Response, session=Depends(get_as
     - Access and refresh token creation
     - User profile and AuthResponse construction
     """
+    # Rate limits first (IP, then email). Email is normalized so "A@x" and "a@x" share a budget.
+    _raise_if_rate_limited(_login_ip_limiter, _client_ip(request), "login_ip")
+    _raise_if_rate_limited(
+        _login_email_limiter, (user.email or "").strip().lower(), "login_email"
+    )
     try:
         auth_result = await auth_service.login_user(user, session)
         logger.info("User logged in user_id=%s", auth_result.user.user_id if auth_result.user else "-")

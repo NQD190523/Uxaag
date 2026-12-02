@@ -8,10 +8,16 @@ Storage layout: ``<DOCUMENT_STORAGE_ROOT>/<chat_room_id>/<folder>/`` (default ro
 ``<repo>/uxaag/storage/document_service``)
 (shared with ``markdown_store.py``). Raises ``HTTPException`` directly, so errors map
 straight to HTTP codes.
+
+Resource limits (env vars, read once per converter instance):
+- ``MAX_PDF_UPLOAD_BYTES``: upload size cap (default 5 MiB).
+- ``MAX_PDF_PAGES`` (default 300): page cap, checked before any text is extracted.
+- ``PDF_MAX_CONCURRENT`` (default 2): PDF extractions running at once in this process.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -23,11 +29,42 @@ from uuid import uuid4
 from fastapi import HTTPException, UploadFile, status
 from shared.logger import get_logger
 
+from services.room_quota import (
+    RoomFileLimitError,
+    RoomStorageLimitError,
+    enforce_room_quota,
+)
+
 try:
     # PyMuPDF is optional at import time so the service can still boot; conversion then returns 503.
     import fitz
 except ImportError:  # pragma: no cover - runtime dependency guard
     fitz = None
+
+
+def _env_int(name: str, default: int) -> int:
+    """Return a positive int from the environment, or ``default`` if unset/invalid."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Module-level semaphore: PyMuPDF extraction is CPU-bound, so a few large PDFs at once would
+# starve the event loop's worker threads and the other requests. Bounding it keeps the
+# service responsive. Created at import (the value is read once per process).
+_PDF_SEMAPHORE = asyncio.Semaphore(_env_int("PDF_MAX_CONCURRENT", 2))
+
+
+class PdfPageLimitError(Exception):
+    """The PDF has more pages than ``MAX_PDF_PAGES`` (router maps to 413)."""
+
+    def __init__(self, page_count: int, max_pages: int) -> None:
+        """Store the counts; the message names only numbers, never file content."""
+        super().__init__(f"PDF has {page_count} pages; the maximum is {max_pages}.")
+        self.page_count = page_count
+        self.max_pages = max_pages
 
 
 @dataclass
@@ -52,7 +89,7 @@ class LightweightPdfMarkdownConverter:
     """
 
     def __init__(self) -> None:
-        """Resolve the storage root, create it and read the upload size limit."""
+        """Resolve the storage root, create it and read the upload and page limits."""
         self.logger = get_logger("document-service")
         # File is src/services/document_converter.py, so parents[4] is the ``uxaag`` directory.
         self.project_root = Path(__file__).resolve().parents[4]
@@ -60,7 +97,8 @@ class LightweightPdfMarkdownConverter:
         # Must match ``MarkdownFileStore`` so PDFs and Markdown share one tree.
         self.storage_root = Path(os.getenv("DOCUMENT_STORAGE_ROOT") or default_root).resolve()
         self.storage_root.mkdir(parents=True, exist_ok=True)
-        self.max_upload_size_bytes = int(os.getenv("MAX_PDF_UPLOAD_BYTES", str(5 * 1024 * 1024)))
+        self.max_upload_size_bytes = _env_int("MAX_PDF_UPLOAD_BYTES", 5 * 1024 * 1024)
+        self.max_pdf_pages = _env_int("MAX_PDF_PAGES", 300)
         # Stream uploads in 1 MiB chunks so large files are never fully held in memory.
         self.read_chunk_size = 1024 * 1024
 
@@ -152,7 +190,7 @@ class LightweightPdfMarkdownConverter:
                         self.max_upload_size_bytes,
                     )
                     raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                         detail=f"Max size exceeded. Maximum allowed PDF size is {self.max_upload_size_bytes} bytes.",
                     )
                 out_file.write(chunk)
@@ -192,11 +230,21 @@ class LightweightPdfMarkdownConverter:
             return text + "\n"
         return header + text + "\n"
 
-    def _count_pdf_pages(self, pdf_path: Path) -> int:
-        """Return the PDF's page count (also validates that the file opens).
+    def _extract_pdf_sync(self, pdf_path: Path) -> tuple[int, str]:
+        """Open the PDF once, check its page count, then extract text page by page.
+
+        Runs in a worker thread (PyMuPDF is synchronous and CPU-bound), so it must not
+        touch the event loop. The page cap is checked right after ``fitz.open`` and before
+        any extraction, so an oversized PDF costs only the open.
+
+        Returns:
+            ``(total_pages, markdown_body)``. Blank pages are skipped; the body is ``""``
+            when no text was found.
 
         Raises:
-            HTTPException: 503 if PyMuPDF is missing, 400 if the PDF cannot be read.
+            HTTPException: 503 if PyMuPDF is missing, 400 if the PDF cannot be read,
+                502 if extraction fails.
+            PdfPageLimitError: The PDF has more than ``max_pdf_pages`` pages.
         """
         if fitz is None:
             raise HTTPException(
@@ -205,51 +253,38 @@ class LightweightPdfMarkdownConverter:
             )
 
         try:
-            with fitz.open(str(pdf_path)) as document:
-                return int(document.page_count)
+            document = fitz.open(str(pdf_path))
         except Exception as exc:
             self.logger.exception("PDF page count failed: file=%s", pdf_path.name)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unable to read PDF: {exc!s}",
+                detail="Unable to read PDF.",
             ) from exc
 
-    def _extract_text_markdown(self, pdf_path: Path) -> str:
-        """Extract text page by page as ``## Page N`` sections (blank pages are skipped).
+        with document:
+            total_pages = int(document.page_count)
+            if total_pages > self.max_pdf_pages:
+                self.logger.warning(
+                    "PDF rejected: reason=too_many_pages pages=%d limit=%d",
+                    total_pages,
+                    self.max_pdf_pages,
+                )
+                raise PdfPageLimitError(total_pages, self.max_pdf_pages)
 
-        Raises:
-            HTTPException: 503 if PyMuPDF is missing.
-        """
-        if fitz is None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="PyMuPDF is not installed. Install PyMuPDF to enable PDF conversion.",
-            )
+            try:
+                parts: list[str] = []
+                for index, page in enumerate(document, start=1):
+                    text = page.get_text("text").strip()
+                    if text:
+                        parts.append(f"## Page {index}\n\n{text}")
+            except Exception as exc:
+                self.logger.exception("PDF conversion failed: file=%s", pdf_path.name)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="PDF to markdown conversion failed.",
+                ) from exc
 
-        parts: list[str] = []
-        with fitz.open(str(pdf_path)) as document:
-            for index, page in enumerate(document, start=1):
-                text = page.get_text("text").strip()
-                if text:
-                    parts.append(f"## Page {index}\n\n{text}")
-        return "\n\n".join(parts).strip()
-
-    def _convert_pdf_path_to_markdown(self, pdf_path: Path) -> str:
-        """Run extraction and map any failure to HTTP 502.
-
-        Raises:
-            HTTPException: 502 if PyMuPDF fails (503 from the extractor is also wrapped as 502).
-        """
-        try:
-            markdown = self._extract_text_markdown(pdf_path)
-        except Exception as exc:
-            self.logger.exception("PDF conversion failed: file=%s", pdf_path.name)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"PDF to markdown conversion failed: {exc!s}",
-            ) from exc
-
-        return str(markdown or "").strip()
+        return total_pages, "\n\n".join(parts).strip()
 
     def _remove_stored_pdf(self, pdf_path: Path) -> None:
         """Best-effort delete of a stored PDF after a failed conversion; failures are only logged."""
@@ -258,6 +293,28 @@ class LightweightPdfMarkdownConverter:
             self.logger.info("Orphan PDF removed after failed conversion: file=%s", pdf_path.name)
         except OSError:
             self.logger.warning("Orphan PDF removal failed: file=%s", pdf_path.name, exc_info=True)
+
+    def _enforce_output_quota(self, chat_room_id: int, markdown_path: Path, markdown: str) -> None:
+        """Check the room quota before writing the generated ``.md`` file.
+
+        The stored PDF is already on disk, so it is counted in the room total; a refusal
+        here makes the caller remove that PDF again.
+
+        Raises:
+            HTTPException: 409 (too many files) or 413 (room storage limit).
+        """
+        try:
+            enforce_room_quota(
+                self._room_root(chat_room_id),
+                markdown_path,
+                len(markdown.encode("utf-8")),
+            )
+        except RoomFileLimitError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except RoomStorageLimitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)
+            ) from exc
 
     async def convert_pdf_to_markdown(
         self,
@@ -276,8 +333,9 @@ class LightweightPdfMarkdownConverter:
             ``ConversionResult`` with the Markdown text and the absolute paths written.
 
         Raises:
-            HTTPException: 400 (not a PDF, bad folder or room id, unreadable PDF), 413 (too
-                large), 422 (no extractable text), 502 (conversion failed), 503 (PyMuPDF missing).
+            HTTPException: 400 (not a PDF, bad folder or room id, unreadable PDF), 409 (room has
+                too many files), 413 (too large, too many pages, or room storage limit), 422 (no
+                extractable text), 502 (conversion failed), 503 (PyMuPDF missing).
         """
         if not upload_file.filename or not upload_file.filename.lower().endswith(".pdf"):
             self.logger.warning(
@@ -301,8 +359,12 @@ class LightweightPdfMarkdownConverter:
 
         await self._persist_upload_to_disk(upload_file, pdf_path)
         try:
-            total_pages = self._count_pdf_pages(pdf_path)
-            raw_markdown = self._convert_pdf_path_to_markdown(pdf_path)
+            # Extraction is synchronous PyMuPDF work: run it in a thread, with at most
+            # PDF_MAX_CONCURRENT running at once (module-level semaphore).
+            async with _PDF_SEMAPHORE:
+                total_pages, raw_markdown = await asyncio.to_thread(
+                    self._extract_pdf_sync, pdf_path
+                )
             markdown = self._post_process_markdown(raw_markdown, upload_file.filename, total_pages)
 
             if not markdown:
@@ -316,6 +378,7 @@ class LightweightPdfMarkdownConverter:
                     detail="PDF conversion completed but no text content was extracted.",
                 )
 
+            self._enforce_output_quota(chat_room_id, markdown_path, markdown)
             markdown_path.write_text(markdown, encoding="utf-8")
         except Exception:
             # Conversion failed after the PDF was stored: drop the orphan PDF (best effort).

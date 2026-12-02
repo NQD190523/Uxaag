@@ -52,6 +52,19 @@ def _headers(authorization: str) -> dict[str, str]:
     }
 
 
+def _is_room_file_limit(response: httpx.Response) -> bool:
+    """True if a 409 from the save endpoint is document-service's room file cap.
+
+    Matches the detail text of ``room_quota.RoomFileLimitError`` (sent through the
+    gateway's ``{"detail": ...}`` body). Any parse problem counts as an ordinary 409.
+    """
+    try:
+        detail = response.json().get("detail", "")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(detail, str) and "maximum number of files" in detail
+
+
 async def check_room_membership(
     *, chat_room_id: int, authorization: str, transport: httpx.AsyncBaseTransport | None = None
 ) -> None:
@@ -140,6 +153,10 @@ async def save_markdown_file(
                     # Saved, but the answer is odd: report the path we asked for.
                     return f"{folder}/{filename}" if folder else filename
             if response.status_code == 409:
+                # 409 means "name taken" (try the next suffix) unless document-service says
+                # the room's file cap is reached; then no other name will help either.
+                if _is_room_file_limit(response):
+                    raise DocumentSaveError("This room has reached the maximum number of files")
                 continue
             if response.status_code == 401:
                 raise GatewayAuthError()
