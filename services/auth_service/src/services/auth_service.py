@@ -40,6 +40,23 @@ def _handle_base(email: str) -> str:
     return base or "user"
 
 
+# A revoked token rotated this recently is treated as a lost race, not theft (see
+# AuthService.refresh_token). Short, so a thief replaying later still trips detection.
+REUSE_GRACE_SECONDS = 30
+
+
+def _rotated_moments_ago(last_used_at: Optional[datetime]) -> bool:
+    """Return True if ``last_used_at`` is within ``REUSE_GRACE_SECONDS`` of now.
+
+    ``consume`` stamps ``last_used_at`` with ``datetime.now()`` when it rotates a
+    token, so the same clock is used here. Logout does not stamp it, so a replayed
+    logged-out token never falls in the grace window.
+    """
+    if last_used_at is None:
+        return False
+    return datetime.now() - last_used_at < timedelta(seconds=REUSE_GRACE_SECONDS)
+
+
 class AuthService(BaseService):
     """
     Service for handling authentication business logic.
@@ -292,10 +309,18 @@ class AuthService(BaseService):
         On success a new access token and a new refresh token are issued and the
         presented refresh token is revoked.
 
-        SECURITY: the new token is created before the old one is revoked, in separate
-        commits and without a transaction, so concurrent requests with the same token
-        can both succeed. Replaying a revoked token is rejected but does not revoke
-        the rest of the user's tokens (no reuse detection).
+        SECURITY (guarantees, after batch B):
+        - Single use: the old token is consumed by one conditional UPDATE, so two
+          concurrent requests with the same token cannot both succeed.
+        - Reuse detection: presenting a token that was already rotated or logged out
+          revokes every refresh token of that user (a stolen token is then useless
+          and the real user must sign in again). A warning is logged with the user id.
+          Exception: a token rotated less than ``REUSE_GRACE_SECONDS`` ago is only
+          rejected, because concurrent refreshes from two tabs look the same.
+        - Serialized with password change: the user row is locked (SELECT ... FOR
+          UPDATE) for the whole rotation, the same lock ``revoke_all_for_user`` takes.
+        - Atomic: the lookup, consume, new-token insert and commit are one transaction;
+          any failure rolls it back, so the old token stays usable.
 
         Args:
             refresh_token: Opaque token from the ``refresh_token`` cookie.
@@ -308,17 +333,41 @@ class AuthService(BaseService):
             ValueError: If the token is unknown, revoked or expired, or its user
                 no longer exists or is disabled.
         """
+        # One transaction for the whole rotation: nothing is committed until the new token
+        # is staged, so any failure below rolls back and leaves the old token usable.
+        refresh_token_repo = RefreshTokenRepository(session)
         try:
-            refresh_token_repo = RefreshTokenRepository(session)
+            # Find the owner first: the user row must be locked before the token is consumed.
             refresh_token_record = await refresh_token_repo.get_by_token(refresh_token)
-
             if not refresh_token_record:
                 raise ValueError("Invalid refresh token")
-            if refresh_token_record.revoked:
-                raise ValueError("Refresh token revoked")
-            if refresh_token_record.expires_at < datetime.utcnow():
-                raise ValueError("Refresh token expired")
-            
+            user_id = int(refresh_token_record.user_id)
+
+            # Same lock as revoke_all_for_user / password change, so they cannot interleave.
+            await refresh_token_repo.lock_user_row(user_id)
+
+            # One conditional UPDATE: only one concurrent caller can win it.
+            if await refresh_token_repo.consume(refresh_token) is None:
+                # Not consumed: re-read under the lock to tell the reasons apart.
+                current = await refresh_token_repo.get_by_token(refresh_token)
+                if current is None:
+                    raise ValueError("Invalid refresh token")
+                if current.revoked and _rotated_moments_ago(current.last_used_at):
+                    # Lost a race with a legitimate rotation (e.g. two browser tabs sharing
+                    # the cookie refreshed together): reject this one, but do not treat it
+                    # as theft, or opening two tabs would log the user out everywhere.
+                    raise ValueError("Refresh token revoked")
+                if current.revoked:
+                    # A token that was already rotated (or logged out) is being replayed:
+                    # treat the family as stolen and end all of this user's sessions.
+                    # revoke_all_for_user commits, so this is kept even though we raise.
+                    self.log_warning("Refresh token reuse detected user_id=%s", user_id)
+                    await refresh_token_repo.revoke_all_for_user(user_id)
+                    raise ValueError("Refresh token revoked")
+                if current.expires_at < datetime.utcnow():
+                    raise ValueError("Refresh token expired")
+                raise ValueError("Invalid refresh token")
+
             # Re-issue the same claims as login (user_id, email, sub) so a refreshed token
             # is indistinguishable from a fresh one; the gateway injects x-user-email from
             # it. Loading the user also stops a disabled or deleted account from
@@ -341,12 +390,11 @@ class AuthService(BaseService):
             refresh_expires_at = datetime.utcnow() + timedelta(
                 days=self.security_util.refresh_token_expire_days
             )
+            # Stage the new row; the commit below also ends the consume and the user-row lock.
             await refresh_token_repo.create(
-                refresh_token_record.user_id, new_refresh_token, refresh_expires_at
+                user_id, new_refresh_token, refresh_expires_at, commit=False
             )
-            await refresh_token_repo.update_last_used(refresh_token)
-            # Raw token, not record.token: the repository only matches raw tokens.
-            await refresh_token_repo.revoke_by_token(refresh_token)
+            await session.commit()
 
             return AuthResponse(
                 success=True,
@@ -359,10 +407,30 @@ class AuthService(BaseService):
                     expires_in=self.security_util.access_token_expire_minutes * 60,
                 ),
             )
-        except ValueError:
-            # The router logs the rejection reason; no second line here.
+        except Exception:
+            # Roll back everything staged in this rotation. The router logs the rejection
+            # reason (ValueError) or the traceback (other errors); no second line here.
+            await session.rollback()
             raise
-    
+
+    async def logout(self, refresh_token: str | None, session: Any) -> None:
+        """Revoke the refresh token presented at logout.
+
+        Unknown, already revoked or missing tokens are a no-op, so logout always succeeds
+        from the client's point of view. Only this one session is ended; the user's other
+        sessions keep their tokens (use reuse detection or a password change for that).
+
+        Args:
+            refresh_token: Raw token from the ``refresh_token`` cookie, or None if absent.
+            session: Async database session.
+
+        Raises:
+            Exception: Any DB error from the revoke (the router still clears the cookie).
+        """
+        if not refresh_token:
+            return
+        await RefreshTokenRepository(session).revoke_by_token(refresh_token)
+
     async def verify_refresh_token(self, session: Any, token: str) -> bool:
         """
         Verify an opaque refresh token by DB lookup only (no JWT decode).

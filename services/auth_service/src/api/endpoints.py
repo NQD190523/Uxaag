@@ -221,6 +221,44 @@ async def refresh_token_endpoint(response: Response, request: Request, session=D
         logger.exception("Token refresh failed")
         raise HTTPException(status_code=500, detail="Refresh token verification failed. Please try again later.")
 
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout_user(request: Request, session=Depends(get_async_session)):
+    """
+    POST /api/v1/auth/logout (gateway: POST /auth/logout)
+
+    Auth: none. Logout must work with an expired access token, so it relies only on the
+    ``refresh_token`` HttpOnly cookie, which is the only credential it acts on.
+    Body: none.
+    Response: 204 with no body; a ``Set-Cookie`` that clears ``refresh_token``.
+    Errors: none surfaced to the client. A DB failure while revoking is logged, and the
+    cookie is still cleared so the browser stops presenting the token.
+    """
+    # SECURITY: read the token from the cookie only, never from the body or query string.
+    refresh_token = request.cookies.get("refresh_token")
+    try:
+        await auth_service.logout(refresh_token, session)
+        if refresh_token:
+            logger.info("User logged out")
+    except Exception:
+        # logger.exception keeps the traceback; the client gets 204 regardless.
+        logger.exception("Logout revoke failed")
+
+    # Build the response here: a Response injected as a parameter is not merged into a
+    # returned Response object, so the cookie would be lost.
+    # The attributes must match the ones set at login/refresh, or the browser keeps the
+    # cookie. Path defaults to "/" in both calls.
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.delete_cookie(
+        key="refresh_token",
+        path="/",
+        httponly=True,
+        secure=False,  # same as set_cookie; set True in production with HTTPS
+        samesite="lax",
+    )
+    return response
+
+
 @router.get("/me", response_model=AuthResponse)
 async def get_me(request: Request, response: Response, session=Depends(get_async_session)):
     """

@@ -31,6 +31,7 @@ from schemas.chat import (
     UserChatRoomResponse,
 )
 from services.chat_service import ChatService
+from services.websocket import websocket_service
 
 # Get configured logger
 logger = get_logger("chat-service")
@@ -382,14 +383,15 @@ async def leave_chat_room(
     caller was the last active member (room deactivated and hidden from every list;
     there is no delete because rooms have no owner yet).
     Errors: 403 caller is not an active participant; 500 otherwise.
-    Note: sockets already open in the room are not closed here; the next message
-    sent on one is refused (closed with 1008), and the client closes its own socket.
+    Side effect: after the membership is removed, this worker closes the caller's open
+    sockets in the room (close code 1008). Sockets on other workers are refused at
+    their next message instead, by the per-message membership check. A failure while
+    closing sockets is logged and does not fail the leave.
     """
     try:
         archived = await chat_service.leave_chat_room(
             chat_room_id=chat_room_id, user_id=int(user_id), session=session
         )
-        return LeaveChatRoomResponse(chat_room_id=str(chat_room_id), room_archived=archived)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except Exception:
@@ -398,6 +400,20 @@ async def leave_chat_room(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal server error",
         )
+
+    # The leave is already committed at this point, so a socket-closing failure must
+    # not turn it into an error response for the client.
+    try:
+        await websocket_service.close_user_in_room(
+            user_id=str(user_id), room_id=str(chat_room_id)
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not close sockets after leave room_id=%s error=%s",
+            chat_room_id,
+            type(e).__name__,
+        )
+    return LeaveChatRoomResponse(chat_room_id=str(chat_room_id), room_archived=archived)
 
 
 @router.patch(

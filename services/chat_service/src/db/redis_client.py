@@ -69,8 +69,9 @@ async def run_room_pubsub_listener(stop_event: asyncio.Event) -> None:
     """Listen to the global chat-list channel and fan out to local WebSockets.
 
     Runs until ``stop_event`` is set (started from the app lifespan). Each
-    received string is forwarded as-is (it is a ``last_message_updated``
-    payload built by ``ws_payloads.build_last_message_payload``).
+    received string goes to ``room_list_fanout.fan_out_room_list_update``, which
+    accepts only ``last_message_updated`` frames and rebuilds them from validated
+    fields before sending them to the room's members.
 
     Args:
         stop_event: Set on shutdown to end the listener and clean up.

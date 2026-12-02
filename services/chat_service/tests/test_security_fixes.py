@@ -60,8 +60,10 @@ def fanout(db, monkeypatch):
 
 
 def _frame(room_id, text="secret text"):
+    # last_message_at is required by the batch B frame validation (room_list_fanout).
     return json.dumps({"action": "last_message_updated", "chat_room_id": str(room_id),
-                       "user_id": str(ALICE), "last_message_text": text})
+                       "user_id": str(ALICE), "last_message_text": text,
+                       "last_message_at": "2026-01-01T10:00:00+00:00"})
 
 
 def _connect(registry, room_id, user_id):

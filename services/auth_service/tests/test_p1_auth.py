@@ -188,10 +188,15 @@ def test_stored_digest_is_not_a_valid_token():
 
 
 class _FakeRefreshRepo:
-    """RefreshTokenRepository stand-in with one stored, valid token."""
+    """RefreshTokenRepository stand-in with one stored, valid token.
+
+    ``consume`` mimics the real conditional UPDATE: it succeeds once for the stored
+    token and returns the owner's id, then the row is revoked.
+    """
 
     record = None
     created = []
+    locked = []
 
     def __init__(self, session):
         pass
@@ -199,11 +204,17 @@ class _FakeRefreshRepo:
     async def get_by_token(self, token):
         return self.record if token == "good" else None
 
-    async def create(self, user_id, token, expires_at):
-        _FakeRefreshRepo.created.append(token)
+    async def lock_user_row(self, user_id):
+        _FakeRefreshRepo.locked.append(user_id)
 
-    async def update_last_used(self, token):
-        pass
+    async def consume(self, token):
+        if token == "good" and self.record is not None and not self.record.revoked:
+            self.record.revoked = True
+            return self.record.user_id
+        return None
+
+    async def create(self, user_id, token, expires_at, *, commit=True):
+        _FakeRefreshRepo.created.append(token)
 
     async def revoke_by_token(self, token):
         pass
@@ -231,6 +242,7 @@ def fakes(monkeypatch):
         expires_at=datetime.utcnow() + timedelta(days=1),
     )
     _FakeRefreshRepo.created = []
+    _FakeRefreshRepo.locked = []
     _FakeUserRepo.user = SimpleNamespace(user_id=42, email="u@example.com", is_active=True)
     monkeypatch.setattr(auth_mod, "RefreshTokenRepository", _FakeRefreshRepo)
     monkeypatch.setattr(auth_mod, "UserRepository", _FakeUserRepo)
@@ -238,7 +250,7 @@ def fakes(monkeypatch):
 
 def test_refreshed_token_has_login_claims(fakes):
     """The new access token carries user_id, email and sub like a login token."""
-    result = asyncio.run(_service().refresh_token("good", session=None))
+    result = asyncio.run(_service().refresh_token("good", session=_FakeSession()))
     claims = jwt.decode(result.token.access_token, SECRET, algorithms=["HS256"])
     assert claims["user_id"] == "42"
     assert claims["sub"] == "42"
@@ -251,7 +263,7 @@ def test_disabled_user_cannot_refresh(fakes):
     """A disabled account is rejected even with a valid refresh token."""
     _FakeUserRepo.user.is_active = False
     with pytest.raises(ValueError, match="disabled"):
-        asyncio.run(_service().refresh_token("good", session=None))
+        asyncio.run(_service().refresh_token("good", session=_FakeSession()))
     assert _FakeRefreshRepo.created == []
 
 
@@ -259,13 +271,13 @@ def test_deleted_user_cannot_refresh(fakes):
     """A token whose user no longer exists is rejected."""
     _FakeUserRepo.user = None
     with pytest.raises(ValueError, match="User not found"):
-        asyncio.run(_service().refresh_token("good", session=None))
+        asyncio.run(_service().refresh_token("good", session=_FakeSession()))
 
 
 def test_unknown_token_is_rejected(fakes):
     """An unknown token never reaches the user lookup."""
     with pytest.raises(ValueError, match="Invalid refresh token"):
-        asyncio.run(_service().refresh_token("bad", session=None))
+        asyncio.run(_service().refresh_token("bad", session=_FakeSession()))
 
 
 # --- Registration sets last_login ------------------------------------------------------------

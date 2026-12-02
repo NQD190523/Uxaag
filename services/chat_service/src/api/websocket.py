@@ -9,7 +9,7 @@ import time
 from typing import Optional
 
 from fastapi import APIRouter, Query, WebSocket
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from shared.log_context import bind_context, bind_user, reset_context
 from shared.logger import get_logger
@@ -190,7 +190,12 @@ async def websocket_chat_endpoint(
                     )
                     close_code = 1008
                     websocket_service.disconnect(websocket, chat_room_id)
-                    await websocket.close(code=1008, reason="No longer a member of this chat room")
+                    # The leave endpoint may already have closed this socket from another
+                    # task (close_user_in_room); a second close raises RuntimeError.
+                    try:
+                        await websocket.close(code=1008, reason="No longer a member of this chat room")
+                    except RuntimeError:
+                        pass
                     break
 
                 # True when the user addressed the model (frontend marks ``@model`` prompts).
@@ -226,7 +231,17 @@ async def websocket_chat_endpoint(
                 websocket_service.disconnect(websocket, chat_room_id)
                 break
 
-            except Exception:
+            except Exception as exc:
+                if (
+                    isinstance(exc, RuntimeError)
+                    and websocket.application_state != WebSocketState.CONNECTED
+                ):
+                    # The server closed this socket while the loop was mid-message (the
+                    # leave endpoint's close_user_in_room); receive_text() then raises
+                    # RuntimeError. Expected, so no traceback and no 1011.
+                    close_code = 1008
+                    websocket_service.disconnect(websocket, chat_room_id)
+                    break
                 logger.exception(
                     "WebSocket runtime error room_id=%s user_id=%s",
                     chat_room_id,

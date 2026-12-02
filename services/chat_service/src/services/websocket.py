@@ -104,6 +104,44 @@ class WebSocketService:
         """Return True if this process holds at least one open socket."""
         return bool(self.active_connections)
 
+    async def close_user_in_room(self, user_id: str, room_id: str, code: int = 1008) -> int:
+        """Close and unregister every socket of one user in one room (this worker only).
+
+        Used when a user leaves a room, so their open socket stops receiving messages
+        right away instead of at its next send. Only sockets held by this process are
+        affected; sockets on other workers are not reachable from here, and their next
+        message is refused by the per-message membership check.
+
+        Close errors are ignored (the socket may already be gone); the socket is
+        unregistered either way.
+
+        Args:
+            user_id: User whose sockets to close (compared as a string).
+            room_id: Room the sockets are registered in.
+            code: WebSocket close code to send (1008 = policy violation).
+
+        Returns:
+            Number of sockets closed and unregistered.
+        """
+        key = self._room_key(room_id)
+        target = str(user_id)
+        # Snapshot first: awaiting a close may let other tasks change the registry.
+        sockets = [
+            socket
+            for socket in self.active_connections.get(key, set())
+            if self.socket_users.get(socket) == target
+        ]
+        for socket in sockets:
+            try:
+                await socket.close(code=code, reason="No longer a member of this chat room")
+            except Exception as e:
+                # Already closed or broken transport: nothing more to tell the client.
+                logger.debug("Socket close failed room_id=%s error=%s", key, type(e).__name__)
+            finally:
+                self.disconnect(socket, key)
+        logger.info("Sockets closed for user room_id=%s closed=%d", key, len(sockets))
+        return len(sockets)
+
     async def broadcast_to_users(self, message: str, user_ids: Set[str]) -> int:
         """Send a text frame to every socket, in any room, owned by one of ``user_ids``.
 
