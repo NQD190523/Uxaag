@@ -23,6 +23,7 @@ load_dotenv(dotenv_path=env_path if env_path.exists() else None)
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from shared.internal_auth import GatewaySecretMiddleware
 from shared.logger import setup_logging
 from shared.request_logging import RequestLoggingMiddleware
 
@@ -56,6 +57,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Only the gateway may call this service: require its x-internal-secret (no-op when
+# INTERNAL_SERVICE_SECRET is unset). Added before RequestLoggingMiddleware so the
+# request log line also records rejected calls.
+app.add_middleware(GatewaySecretMiddleware)
 
 # Added after CORS so it is the outermost middleware: it assigns/propagates
 # X-Request-ID and logs method, path, status and duration of every request.

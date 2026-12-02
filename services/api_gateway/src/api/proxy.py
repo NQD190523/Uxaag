@@ -12,6 +12,7 @@ import time
 import httpx
 from core.config import SERVICES
 from core.security import require_auth
+from shared.internal_auth import INTERNAL_SECRET_HEADER, get_internal_secret
 from shared.log_context import REQUEST_ID_HEADER, bind_user, get_request_id
 from shared.logger import get_logger
 
@@ -27,6 +28,8 @@ _REQUEST_DROP_HEADERS = frozenset(
         "connection",
         "x-user-id",
         "x-user-email",
+        # Only the gateway may set the service-to-service secret (never a client).
+        "x-internal-secret",
         # Re-added once from the gateway's own (validated) request id, never duplicated.
         "x-request-id",
     }
@@ -54,7 +57,9 @@ async def proxy_request(request: Request, service: str) -> Response:
 
     Steps: look up the service, verify the JWT if ``protected`` (default True), strip the
     public prefix, forward headers (dropping any client-sent ``x-user-id`` / ``x-user-email`` and
-    injecting them from the verified JWT claims), stream back.
+    injecting them from the verified JWT claims; dropping any client-sent
+    ``x-internal-secret`` and adding the gateway's own when ``INTERNAL_SERVICE_SECRET``
+    is set), stream back.
 
     Args:
         request: Incoming request (method, path, query, headers, cookies, body).
@@ -109,6 +114,13 @@ async def proxy_request(request: Request, service: str) -> Response:
             headers["x-user-id"] = str(user_id)
         if email:
             headers["x-user-email"] = str(email)
+
+    # SECURITY: prove to the upstream that this call came through the gateway. Services
+    # with GatewaySecretMiddleware reject requests without it; read per request so a
+    # changed env/test value takes effect immediately.
+    internal_secret = get_internal_secret()
+    if internal_secret:
+        headers[INTERNAL_SECRET_HEADER] = internal_secret
 
     # Forward the request id so downstream services log under the same id.
     headers[REQUEST_ID_HEADER] = get_request_id()

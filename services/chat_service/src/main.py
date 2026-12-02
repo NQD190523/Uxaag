@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from shared.internal_auth import GatewaySecretMiddleware
 from shared.logger import get_logger, setup_logging
 from shared.request_logging import RequestLoggingMiddleware
 
@@ -57,6 +58,11 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+# Only the gateway may call this service: require its x-internal-secret (no-op when
+# INTERNAL_SERVICE_SECRET is unset). Added before RequestLoggingMiddleware so the
+# request log line also records rejected calls. The WebSocket route is not affected.
+app.add_middleware(GatewaySecretMiddleware)
 
 # One log line per HTTP request (method, path, status, duration) with a request id.
 # Added before CORS so CORS ends up outermost and its preflight replies still work.

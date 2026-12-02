@@ -39,11 +39,13 @@ def _app() -> FastAPI:
 @pytest.fixture
 def fake_chat(monkeypatch):
     """Replace the chat-service call; returns a dict to steer it and count calls."""
-    state = {"answer": True, "error": None, "calls": 0}
+    state = {"answer": True, "error": None, "calls": 0, "auths": []}
 
     async def fake_fetch(*, chat_room_id, authorization):
         state["calls"] += 1
-        assert authorization == "Bearer test-token"  # token is forwarded unchanged
+        # Record the forwarded token so tests can check it is passed through unchanged.
+        state["auths"].append(authorization)
+        assert authorization.startswith("Bearer ")
         if state["error"]:
             raise state["error"]
         return state["answer"]
@@ -105,6 +107,35 @@ def test_negative_answer_is_not_cached(fake_chat):
     assert client.get("/chat-room/5/tree", headers=AUTH).status_code == 403
     fake_chat["answer"] = True
     assert client.get("/chat-room/5/tree", headers=AUTH).status_code == 200
+    assert fake_chat["calls"] == 2
+
+
+def test_cache_is_keyed_on_token_not_user_header(fake_chat):
+    """Same token with a different x-user-id still hits the cache (key is the token)."""
+    client = TestClient(_app())
+    assert client.get("/chat-room/5/tree", headers=AUTH).status_code == 200
+    other_header = {"x-user-id": "99", "Authorization": "Bearer test-token"}
+    assert client.get("/chat-room/5/tree", headers=other_header).status_code == 200
+    assert fake_chat["calls"] == 1
+
+
+def test_different_token_same_user_is_checked_again(fake_chat):
+    """A second token for the same user id is not served from the first token's entry."""
+    client = TestClient(_app())
+    assert client.get("/chat-room/5/tree", headers=AUTH).status_code == 200
+    other_token = {"x-user-id": "7", "Authorization": "Bearer other-token"}
+    assert client.get("/chat-room/5/tree", headers=other_token).status_code == 200
+    assert fake_chat["calls"] == 2
+    assert fake_chat["auths"] == ["Bearer test-token", "Bearer other-token"]
+
+
+def test_rejected_second_token_gives_401(fake_chat):
+    """When chat-service rejects the second token, the dependency answers 401."""
+    client = TestClient(_app())
+    assert client.get("/chat-room/5/tree", headers=AUTH).status_code == 200
+    fake_chat["error"] = MembershipAuthError("expired")
+    other_token = {"x-user-id": "7", "Authorization": "Bearer other-token"}
+    assert client.get("/chat-room/5/tree", headers=other_token).status_code == 401
     assert fake_chat["calls"] == 2
 
 

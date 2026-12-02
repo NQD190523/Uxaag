@@ -14,13 +14,17 @@ Trade-off: a user removed from a room keeps access for up to the TTL
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 
 from clients.chat_membership_client import fetch_room_membership
 
-# (user_id, chat_room_id) -> monotonic expiry time. In-process only, so each worker
-# keeps its own copy; that is fine for a short TTL.
+# (sha256 of the Authorization header, chat_room_id) -> monotonic expiry time.
+# Keyed on the token, not x-user-id: a hit then proves the caller presents the same
+# token that chat-service already accepted for this room. x-user-id is only as
+# trustworthy as the network path to this service, so it must not be the key.
+# In-process only, so each worker keeps its own copy; that is fine for a short TTL.
 _member_cache: dict[tuple[str, int], float] = {}
 # Hard cap so a long-running process cannot grow the dict without bound.
 _MAX_CACHE_ENTRIES = 10_000
@@ -43,10 +47,12 @@ async def is_room_member(*, user_id: str, chat_room_id: int, authorization: str)
     """Return True if ``user_id`` is an active participant of ``chat_room_id``.
 
     Args:
-        user_id: Caller id from the gateway's ``x-user-id`` header (cache key only;
-            chat-service derives the identity from the token itself).
+        user_id: Caller id from the gateway's ``x-user-id`` header. Not used for the
+            cache key (see the comment above ``_member_cache``); kept so callers
+            need not change.
         chat_room_id: Room being accessed.
-        authorization: Caller's ``Authorization`` header, forwarded to the gateway.
+        authorization: Caller's ``Authorization`` header, forwarded to the gateway;
+            its sha256 is part of the cache key.
 
     Returns:
         Membership answer, from cache when a fresh positive entry exists.
@@ -55,7 +61,9 @@ async def is_room_member(*, user_id: str, chat_room_id: int, authorization: str)
         MembershipAuthError / MembershipCheckError: Propagated from the client;
             the router maps them to 401 / 503.
     """
-    key = (str(user_id), int(chat_room_id))
+    # Hash so raw tokens are never held as dict keys.
+    token_hash = hashlib.sha256(authorization.encode("utf-8")).hexdigest()
+    key = (token_hash, int(chat_room_id))
     now = time.monotonic()
     expiry = _member_cache.get(key)
     if expiry is not None and expiry > now:

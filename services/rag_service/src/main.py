@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from shared.internal_auth import GatewaySecretMiddleware
 from shared.logger import get_logger, setup_logging
 from shared.request_logging import RequestLoggingMiddleware
 
@@ -46,6 +47,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Only the gateway may call this service: require its x-internal-secret (no-op when
+# INTERNAL_SERVICE_SECRET is unset). Added before RequestLoggingMiddleware so the
+# request log line also records rejected calls.
+app.add_middleware(GatewaySecretMiddleware)
 
 # One log line per HTTP request (id, user, status, duration).
 app.add_middleware(RequestLoggingMiddleware)
