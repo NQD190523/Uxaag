@@ -74,10 +74,45 @@ async def fetch_page(url: str, *, transport: httpx.AsyncBaseTransport | None = N
         raise FetchError("The site took too long to answer") from e
 
 
+def _pinned_request_parts(url: str, ip: str) -> tuple[httpx.URL, str, str]:
+    """Split a URL into the pinned request target, the ``Host`` header and the SNI name.
+
+    The connection goes to ``ip`` (already validated by the SSRF guard), while the
+    certificate and the virtual host still belong to the original name. Scheme, path,
+    query and an explicit port are kept as written.
+
+    Args:
+        url: Absolute http(s) URL with the original host name.
+        ip: The validated public IP address to connect to.
+
+    Returns:
+        ``(target_url, host_header, hostname)``. ``target_url`` uses ``ip`` as its host,
+        ``host_header`` is the original host (plus ``:port`` for a non-default port) and
+        ``hostname`` is the original host name, used for TLS SNI and certificate checks.
+    """
+    parsed = httpx.URL(url)
+    # raw_host is the punycode form httpx connects to; IPv6 literals need brackets in
+    # a URL and in a Host header.
+    hostname = parsed.raw_host.decode("ascii")
+    ip_host = f"[{ip}]" if ":" in ip else ip
+    host_header = f"[{hostname}]" if ":" in hostname else hostname
+    if parsed.port is not None:
+        # Only an explicit port is kept, so the default port is never written out.
+        ip_host = f"{ip_host}:{parsed.port}"
+        host_header = f"{host_header}:{parsed.port}"
+    target = httpx.URL(f"{parsed.scheme}://{ip_host}{parsed.raw_path.decode('ascii')}")
+    return target, host_header, hostname
+
+
 async def _fetch_with_redirects(
     current: str, transport: httpx.AsyncBaseTransport | None
 ) -> FetchedPage:
-    """Follow redirects by hand, running the SSRF guard before every hop.
+    """Follow redirects by hand, running the SSRF guard and the IP pin on every hop.
+
+    Each hop resolves and validates its host once, then connects only to those
+    validated addresses, IPv4 first (see ``_send_pinned``). This closes the DNS rebinding gap: httpx
+    never looks the name up again, so a second answer cannot send the request to an
+    internal address.
 
     Raises:
         UrlNotAllowedError, FetchError: As described in ``fetch_page``.
@@ -89,28 +124,76 @@ async def _fetch_with_redirects(
         follow_redirects=False,
         trust_env=False,
         transport=transport,
+        # No keep-alive: the pool is keyed by (scheme, IP, port), so a redirect to
+        # another host on the same IP would reuse a TLS connection whose certificate
+        # was only checked for the first host.
+        limits=httpx.Limits(max_keepalive_connections=0),
         headers={
             "User-Agent": config.CRAWLER_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         },
     ) as client:
         for _hop in range(config.CRAWL_MAX_REDIRECTS + 1):
-            await assert_url_allowed(current)
+            addresses = _connect_order(await assert_url_allowed(current))
             try:
-                async with client.stream("GET", current) as response:
+                response = await _send_pinned(client, current, addresses)
+                try:
                     if response.is_redirect:
                         location = response.headers.get("location")
                         if not location:
                             raise FetchError("Redirect without a target")
-                        # Location may be relative to the URL that sent it.
+                        # Location may be relative to the URL that sent it. Join against
+                        # the original URL, never the pinned IP URL.
                         current = urljoin(current, location)
                         continue
                     return await _read_page(current, response)
+                finally:
+                    await response.aclose()
             except httpx.TimeoutException as e:
                 raise FetchError("The site took too long to answer") from e
             except httpx.HTTPError as e:
                 raise FetchError("The site could not be reached") from e
     raise FetchError("Too many redirects")
+
+
+def _connect_order(addresses: list[str]) -> list[str]:
+    """Return the validated addresses with IPv4 first.
+
+    ``resolve_host`` sorts as strings, which can put IPv6 first; many hosts (Docker's
+    default network included) have no IPv6 route, so IPv4 is the safer first try.
+    """
+    return sorted(addresses, key=lambda a: ":" in a)
+
+
+async def _send_pinned(
+    client: httpx.AsyncClient, url: str, addresses: list[str]
+) -> httpx.Response:
+    """Send GET ``url`` to each validated address in turn until one connects.
+
+    Only addresses the SSRF guard approved are tried, so falling back never reaches
+    an unchecked IP, and each attempt still verifies the certificate for the real
+    host. Only connection failures (httpcore also reports TLS failures as
+    ``ConnectError``) move on to the next address; other errors are raised at once.
+
+    Raises:
+        httpx.HTTPError: The last connection error, or any non-connect error.
+    """
+    last_error: httpx.ConnectError | None = None
+    for address in addresses:
+        target, host_header, hostname = _pinned_request_parts(url, address)
+        # sni_hostname makes httpcore use the original name for TLS SNI and for
+        # certificate verification, so the pinned IP still needs a valid cert for the
+        # real host. It is only meaningful for https.
+        extensions = {"sni_hostname": hostname} if target.scheme == "https" else {}
+        request = client.build_request(
+            "GET", target, headers={"Host": host_header}, extensions=extensions
+        )
+        try:
+            return await client.send(request, stream=True)
+        except httpx.ConnectError as e:
+            last_error = e
+    assert last_error is not None  # assert_url_allowed never returns an empty list
+    raise last_error
 
 
 async def _read_page(url: str, response: httpx.Response) -> FetchedPage:

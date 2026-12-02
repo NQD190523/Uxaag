@@ -14,9 +14,11 @@ Rules:
       and other IPv6 forms that embed IPv4 (NAT64, 6to4, Teredo, IPv4-compatible,
       SIIT) are refused.
 
-Known gap (DNS rebinding): the name is resolved here and again by httpx when it connects,
-so a hostile DNS server could answer differently the second time. Pinning the connection
-to the checked IP needs a custom transport and is not done yet.
+DNS rebinding is prevented by pinning: ``assert_url_allowed`` returns the validated
+addresses, and ``services/page_fetcher.py`` connects to the first one directly (URL host
+replaced by the IP, original name sent in ``Host`` and as TLS ``sni_hostname``). The name
+is therefore resolved once per hop, and httpx never performs a second, possibly
+different, DNS lookup.
 """
 
 from __future__ import annotations
@@ -137,11 +139,15 @@ async def resolve_host(host: str, port: int) -> list[str]:
     return sorted({info[4][0] for info in infos})
 
 
-async def assert_url_allowed(url: str) -> None:
-    """Raise unless ``url`` is a public http(s) URL.
+async def assert_url_allowed(url: str) -> list[str]:
+    """Raise unless ``url`` is a public http(s) URL, and return the validated addresses.
 
     Every resolved address must be public. Accepting a name with one public and one
     private address would let the connection pick the private one.
+
+    Returns:
+        The sorted IP address strings the name resolved to, all verified public. The
+        caller must connect to one of these (pinning), not resolve the name again.
 
     Raises:
         UrlNotAllowedError: Any rule in the module docstring is broken.
@@ -152,3 +158,4 @@ async def assert_url_allowed(url: str) -> None:
         raise UrlNotAllowedError("The host name could not be resolved")
     if not all(is_public_address(a) for a in addresses):
         raise UrlNotAllowedError("Private or internal addresses cannot be imported")
+    return addresses

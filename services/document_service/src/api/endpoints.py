@@ -14,7 +14,7 @@ Errors are raised as ``HTTPException`` by the service layer (400/404/409/413/422
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
 from shared.logger import get_logger
 
 from api.dependencies import require_room_member
@@ -34,6 +34,7 @@ from schemas.document import (
     SaveMarkdownRequest,
     SaveMarkdownResponse,
 )
+from services.collab_key import room_collab_key
 from services.document_converter import LightweightPdfMarkdownConverter
 from services.markdown_store import MarkdownFileStore
 
@@ -293,6 +294,24 @@ async def delete_entry(
         relative_path=relative_path,
         tree=_room_tree(chat_room_id),
     )
+
+
+@router.get("/chat-room/{chat_room_id}/collab-key")
+async def get_collab_key(
+    chat_room_id: int,
+    response: Response,
+    x_user_id: str = Depends(require_room_member),
+):
+    """GET /documents/chat-room/{chat_room_id}/collab-key - key for the room's y-webrtc doc rooms.
+
+    Auth: ``x-user-id`` + Bearer token; caller must be a room member (403 otherwise).
+    Returns: ``{"chat_room_id": int, "room_key": str}`` where ``room_key`` is 64 hex chars.
+    The response is marked ``Cache-Control: no-store`` so no proxy or browser cache keeps
+    the key after the membership check.
+    Errors: 401 / 403 / 503 from ``require_room_member``.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    return {"chat_room_id": chat_room_id, "room_key": room_collab_key(chat_room_id)}
 
 
 @router.get("/health")

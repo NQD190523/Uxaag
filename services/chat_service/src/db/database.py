@@ -5,18 +5,22 @@ Connects to the shared Supabase Postgres (URL from ``config``). Use
 WebSocket / ``asyncio.create_task`` work that outlives a request.
 """
 
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, AsyncIterator
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, async_sessionmaker
 from sqlmodel.ext.asyncio.session import AsyncSession
 from core.config import config
+from shared.db_ssl import resolve_db_ssl
 from shared.logger import get_logger
 
 # Get configured logger
 logger = get_logger("chat-service")
+# Resolve the URL once: the TLS rule reads its host, the engine uses it as the connection.
+_database_url = config.get_database_url()
 # Create an asynchronous SQLAlchemy engine
 engine: AsyncEngine = create_async_engine (
-        config.get_database_url(),
+        _database_url,
         echo=False,  # Set to True to log every SQL statement (noisy)
         future=True,
         # SECURITY: keep bound values (message text, ids) out of DB error messages,
@@ -27,8 +31,9 @@ engine: AsyncEngine = create_async_engine (
         pool_pre_ping=True,
         pool_recycle=300,
         connect_args={
-            # asyncpg options: TLS disabled and a 60 s per-query timeout.
-            "ssl": False,
+            # asyncpg options: TLS mode from DB_SSL (default: TLS for remote hosts, none for
+            # localhost; see shared/db_ssl.py) and a 60 s per-query timeout.
+            "ssl": resolve_db_ssl(_database_url, os.getenv("DB_SSL")),
             "command_timeout": 60,
         },
 )

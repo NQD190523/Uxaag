@@ -1,7 +1,7 @@
 """Database connectivity preflight for the local startup script.
 
-Reads ``DATABASE_URL`` from a service's ``.env`` file (default:
-``services/chat_service/.env``) and checks, step by step, that the shared
+Reads ``DATABASE_URL`` (and ``DB_SSL``, which picks the TLS mode like the services do)
+from a service's ``.env`` file (default: ``services/chat_service/.env``) and checks, step by step, that the shared
 Supabase Postgres is reachable: URL parse -> DNS -> TCP -> Postgres login ->
 expected tables. On failure it prints which step failed and the likely cause.
 
@@ -18,6 +18,7 @@ Exit codes: 0 = connected, 1 = failed (details printed), 2 = asyncpg missing.
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import sys
 import time
@@ -46,11 +47,60 @@ def fail(step: str, reason: str, hints: list[str]) -> None:
     sys.exit(1)
 
 
-def read_database_url(env_path: Path) -> str:
-    """Return ``DATABASE_URL`` from a dotenv file, without surrounding quotes.
+def read_env_value(env_path: Path, key: str) -> str:
+    """Return the value of ``key`` from a dotenv file, without surrounding quotes.
 
     Why not python-dotenv: this script must also run with a bare interpreter, and
-    only one key is needed. Later duplicates win, matching python-dotenv.
+    only a few keys are needed. Later duplicates win, matching python-dotenv.
+
+    Args:
+        env_path: Path to the ``.env`` file.
+        key: Variable name, e.g. ``DATABASE_URL``.
+
+    Returns:
+        The value, or an empty string when the key is absent.
+    """
+    value = ""
+    for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(key) and "=" in stripped:
+            name, raw = stripped.split("=", 1)
+            if name.strip() == key:
+                value = raw.strip().strip('"').strip("'")
+    return value
+
+
+def resolve_db_ssl(url: str, env_value: str) -> bool | str:
+    """Return the asyncpg ``ssl`` argument, using the same rule as the services.
+
+    Duplicated on purpose: this script cannot import ``shared``. Keep it in sync with
+    ``libs/shared/shared/db_ssl.py``. ``DB_SSL`` wins when set (``disable`` -> False,
+    ``prefer``/``require``/``verify-full`` as-is). When unset, localhost gets no TLS and
+    any other host gets ``require``.
+
+    Args:
+        url: The ``postgresql+asyncpg://`` URL (only its host is read).
+        env_value: Raw ``DB_SSL`` value, empty when unset.
+
+    Returns:
+        ``False`` or an asyncpg sslmode string.
+
+    Raises:
+        ValueError: ``DB_SSL`` has an unknown value.
+    """
+    raw = env_value.strip().lower()
+    if raw == "disable":
+        return False
+    if raw in {"prefer", "require", "verify-full"}:
+        return raw
+    if raw:
+        raise ValueError("DB_SSL must be one of: disable, prefer, require, verify-full")
+    host = urlsplit(url).hostname or ""
+    return False if host in {"localhost", "127.0.0.1", "::1"} else "require"
+
+
+def read_database_url(env_path: Path) -> str:
+    """Return ``DATABASE_URL`` from a dotenv file, without surrounding quotes.
 
     Args:
         env_path: Path to the ``.env`` file.
@@ -60,13 +110,7 @@ def read_database_url(env_path: Path) -> str:
     """
     if not env_path.exists():
         fail("Config", f"env file not found: {env_path}", ["Create it with DATABASE_URL=..."])
-    url = ""
-    for line in env_path.read_text(encoding="utf-8-sig").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("DATABASE_URL") and "=" in stripped:
-            key, value = stripped.split("=", 1)
-            if key.strip() == "DATABASE_URL":
-                url = value.strip().strip('"').strip("'")
+    url = read_env_value(env_path, "DATABASE_URL")
     if not url:
         fail("Config", f"DATABASE_URL missing or empty in {env_path}", [
             "Each line must look like DATABASE_URL=postgresql+asyncpg://...",
@@ -108,7 +152,10 @@ def classify_login_error(exc: BaseException) -> tuple[str, list[str]]:
             "Project may be paused/restoring in Supabase, or the network blocks Postgres.",
         ]
     if "ssl" in low:
-        return reason, ["Services connect with ssl=False; the pooler may now require SSL."]
+        return reason, [
+            "TLS mismatch: set DB_SSL in the service .env (require for Supabase,",
+            "disable only for a local Postgres without TLS).",
+        ]
     if isinstance(exc, ConnectionError) or "connection" in low:
         return reason, [
             "Connection dropped during login: project paused, pooler overloaded,",
@@ -117,21 +164,22 @@ def classify_login_error(exc: BaseException) -> tuple[str, list[str]]:
     return reason, ["Unexpected error; see the message above."]
 
 
-async def try_login(dsn: str) -> None:
-    """Log in with the same asyncpg options chat-service uses and inspect the schema.
+async def try_login(dsn: str, ssl_mode: bool | str) -> None:
+    """Log in with the same asyncpg options the services use and inspect the schema.
 
     Args:
         dsn: Plain ``postgresql://`` DSN (the ``+asyncpg`` driver suffix removed).
+        ssl_mode: TLS argument resolved by ``resolve_db_ssl``, same as the services use.
     """
     import asyncpg
 
     started = time.perf_counter()
     try:
-        # Mirror chat_service/src/db/database.py connect_args (ssl=False) so a pass
-        # here means the services will connect too. statement_cache_size=0 keeps the
-        # check safe on the transaction pooler (port 6543), which has no prepared stmts.
+        # Mirror the services' connect_args (ssl from resolve_db_ssl) so a pass here means
+        # the services will connect too. statement_cache_size=0 keeps the check safe on
+        # the transaction pooler (port 6543), which has no prepared statements.
         conn = await asyncpg.connect(
-            dsn, timeout=TIMEOUT_S, ssl=False, statement_cache_size=0
+            dsn, timeout=TIMEOUT_S, ssl=ssl_mode, statement_cache_size=0
         )
     except BaseException as exc:  # noqa: BLE001 - every failure is reported, not raised
         if isinstance(exc, KeyboardInterrupt):
@@ -178,6 +226,12 @@ def main() -> None:
     db_name = parts.path.lstrip("/") or "(none)"
     pw_len = len(unquote(parts.password or ""))
     mode = {5432: "session pooler / direct", 6543: "transaction pooler"}.get(port, "custom port")
+    # DB_SSL from the same .env (falls back to the process environment), resolved like the services.
+    try:
+        ssl_mode = resolve_db_ssl(url, read_env_value(env_path, "DB_SSL") or os.getenv("DB_SSL", ""))
+    except ValueError as exc:
+        fail("Config", str(exc), ["Fix DB_SSL in the service .env (or unset it)."])
+        return
     print(f"  Source : {env_path}")
     print(f"  Target : scheme={parts.scheme} host={host} port={port} ({mode}) db={db_name} password_len={pw_len}")
     if parts.scheme != "postgresql+asyncpg":
@@ -209,7 +263,7 @@ def main() -> None:
     except ImportError:
         print("  [SKIP] asyncpg not installed in this Python; login not tested.")
         sys.exit(2)
-    asyncio.run(try_login(url.replace("postgresql+asyncpg://", "postgresql://", 1)))
+    asyncio.run(try_login(url.replace("postgresql+asyncpg://", "postgresql://", 1), ssl_mode))
     print("  Database OK.")
 
 

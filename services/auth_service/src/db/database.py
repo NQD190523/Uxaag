@@ -4,10 +4,12 @@ Builds the SQLAlchemy async engine for the shared Supabase Postgres and exposes
 ``get_async_session`` for FastAPI ``Depends``.
 """
 
+import os
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, async_sessionmaker
 from sqlmodel.ext.asyncio.session import AsyncSession
 from core.config import setting
+from shared.db_ssl import resolve_db_ssl
 
 # Create an asynchronous SQLAlchemy
 engine: AsyncEngine = create_async_engine (
@@ -19,10 +21,12 @@ engine: AsyncEngine = create_async_engine (
         hide_parameters=True,
         pool_pre_ping=True,
         pool_recycle=300,
-        # TODO(security): ssl is disabled here, which is only acceptable for local/dev connections;
-        # revisit if the DB host requires TLS. command_timeout is in seconds.
+        # TLS: DB_SSL overrides the default. Unset means TLS for remote hosts and none for
+        # localhost (see shared/db_ssl.py). Invalid DB_SSL raises at import, so the
+        # service fails to start instead of connecting without TLS.
+        # command_timeout is in seconds.
         connect_args={
-            "ssl": False,
+            "ssl": resolve_db_ssl(setting.DATABASE_URL, os.getenv("DB_SSL")),
             "command_timeout": 60,
         },
 )

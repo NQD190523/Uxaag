@@ -106,7 +106,8 @@ def test_redirect_to_internal_host_is_blocked(dns):
     seen = []
 
     def handler(request):
-        seen.append(request.url.host)
+        # Requests go to the pinned IP; the original name is in the Host header.
+        seen.append(request.headers["host"])
         return httpx.Response(302, headers={"location": "http://internal.test/secret"})
 
     with pytest.raises(UrlNotAllowedError):
@@ -115,13 +116,110 @@ def test_redirect_to_internal_host_is_blocked(dns):
 
 
 def test_relative_redirect_is_followed(dns):
+    """Location is joined to the original URL and the hop is pinned to the same IP again."""
+    hops = []
+
     def handler(request):
+        hops.append((request.url.host, request.headers["host"], request.url.path))
         if request.url.path == "/old":
             return httpx.Response(301, headers={"location": "/new"})
         return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<p>hi</p>")
 
     page = asyncio.run(fetch_page("https://public.test/old", transport=_transport(handler)))
     assert page.url == "https://public.test/new"
+    assert hops == [("1.1.1.1", "public.test", "/old"), ("1.1.1.1", "public.test", "/new")]
+
+
+# --- DNS rebinding: the name is resolved once per hop and the IP is pinned ----------
+
+
+def test_rebinding_answer_cannot_redirect_the_connection(monkeypatch):
+    """The first answer is public; a later answer (127.0.0.1) is never connected to.
+
+    Every request goes to the validated public IP, with the original name in Host and
+    as the TLS SNI name. Only one lookup happens, so the rebinding answer is never used.
+    """
+    answers = iter([["93.184.216.34"], ["127.0.0.1"], ["127.0.0.1"]])
+    lookups = []
+
+    async def resolve(host, port):
+        lookups.append(host)
+        return next(answers)
+
+    monkeypatch.setattr(url_guard, "resolve_host", resolve)
+    seen = []
+
+    def handler(request):
+        seen.append(
+            (
+                request.url.host,
+                request.headers["host"],
+                request.extensions.get("sni_hostname"),
+            )
+        )
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<p>x</p>")
+
+    asyncio.run(fetch_page("https://rebind.test/page", transport=_transport(handler)))
+    assert seen == [("93.184.216.34", "rebind.test", "rebind.test")]
+    assert lookups == ["rebind.test"]
+
+
+def test_falls_back_to_next_validated_address_ipv4_first(monkeypatch):
+    """IPv4 is tried first; if it cannot connect, the next validated address is used.
+
+    Only addresses the guard approved are ever contacted.
+    """
+    monkeypatch.setattr(
+        url_guard, "resolve_host", _fake_dns({"dual.test": ["2606:4700::1", "1.1.1.1", "8.8.8.8"]})
+    )
+    tried = []
+
+    def handler(request):
+        tried.append(request.url.host)
+        if request.url.host == "1.1.1.1":
+            raise httpx.ConnectError("unreachable", request=request)
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<p>x</p>")
+
+    asyncio.run(fetch_page("https://dual.test/", transport=_transport(handler)))
+    assert tried == ["1.1.1.1", "8.8.8.8"]
+
+
+def test_rebinding_on_redirect_hop_is_refused(monkeypatch):
+    """A redirect hop that now resolves to loopback is refused before any request."""
+    answers = iter([["93.184.216.34"], ["127.0.0.1"]])
+
+    async def resolve(host, port):
+        return next(answers)
+
+    monkeypatch.setattr(url_guard, "resolve_host", resolve)
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        return httpx.Response(302, headers={"location": "/second"})
+
+    with pytest.raises(UrlNotAllowedError, match="Private or internal"):
+        asyncio.run(fetch_page("https://rebind.test/", transport=_transport(handler)))
+    assert seen == ["93.184.216.34"]  # loopback was never contacted
+
+
+def test_pinned_https_sends_original_name_and_sni(monkeypatch):
+    """Explicit non-default port stays in the URL and in the Host header."""
+    monkeypatch.setattr(url_guard, "resolve_host", _fake_dns({"public.test": ["1.1.1.1"]}))
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["host"] = request.headers["host"]
+        seen["sni"] = request.extensions.get("sni_hostname")
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    asyncio.run(fetch_page("https://public.test:8443/a?q=1", transport=_transport(handler)))
+    assert seen == {
+        "url": "https://1.1.1.1:8443/a?q=1",
+        "host": "public.test:8443",
+        "sni": "public.test",
+    }
 
 
 def test_redirect_loop_stops(dns, monkeypatch):
